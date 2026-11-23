@@ -53,40 +53,66 @@
 #include <drivers/soc.h>
 
 /* ------------------------------------------------------------------------ */
-/* Internal context: message buffer + key                                   */
+/* Design (decision 5 / B19)                                                */
+/*                                                                          */
+/* Hardware HMAC (DTHE_HMACSHA_compute) is only validated by TI for         */
+/* SHA-256 and SHA-512, so it is used for those two. MD5, SHA-1, SHA-224    */
+/* and SHA-384 are composed per RFC 2104 from the DTHE one-shot hash:       */
+/*     H((K ^ opad) || H((K ^ ipad) || msg))                                */
+/* The message is buffered until Final in both cases (the DTHE driver has a */
+/* single global hash context and cannot interleave streams). For the       */
+/* generic path the first block of the buffer is reserved for the ipad.     */
+/* The buffered message is limited by the DTHE per-call limit (4194303      */
+/* bytes for SHA-256, 8388607 for the others, including the ipad block on   */
+/* the generic path); Update beyond that returns BUFFER_E. Unlike plain     */
+/* hashing, WOLFSSL_TI_HASH_MAX_BUF does not apply here (TLS record MACs    */
+/* are larger than 4 KB); the heap size is the practical limit.             */
 /* ------------------------------------------------------------------------ */
+
+/* DTHE_SHA_compute()/DTHE_HMACSHA_compute() input limits (dthe_sha.c) */
+#define TI_SHA256_MAX_LEN   4194303U
+#define TI_SHA512_MAX_LEN   8388607U
+
+#define TI_HMAC_MAX_BLOCK   128U     /* SHA-384/512 block size */
+#define TI_HMAC_MAX_DIGEST  64U
+
 typedef struct {
     byte   *msg;
     word32 used;
     word32 len;
 } TiHmacBuf;
 
-static int hmacBufInit(TiHmacBuf *b)
+static void hmacBufInit(TiHmacBuf *b)
 {
     b->msg  = NULL;
     b->used = 0;
     b->len  = 0;
-    return 0;
 }
 
-static int hmacBufUpdate(TiHmacBuf *b, const byte* data, word32 dataSz)
+static int hmacBufUpdate(TiHmacBuf *b, const byte* data, word32 dataSz,
+                         word32 maxSz)
 {
-    void *p;
-    word32 newSz;
+    byte  *p;
+    word32 newSz, cap;
 
     if (b == NULL) return BAD_FUNC_ARG;
     if (dataSz == 0) return 0;
     if (data == NULL || !WC_SAFE_SUM_WORD32(b->used, dataSz, newSz))
         return BAD_FUNC_ARG;
+    if (newSz > maxSz) return BUFFER_E;
 
     if (b->len < newSz) {
+        cap = b->len * 2U;
+        if (cap < b->len || cap > maxSz) cap = maxSz;   /* overflow / cap */
+        if (cap < 128U) cap = 128U;
+        if (cap < newSz) cap = newSz;
         if (b->msg == NULL)
-            p = XMALLOC(newSz, NULL, DYNAMIC_TYPE_TMP_BUFFER);
+            p = (byte*)XMALLOC(cap, NULL, DYNAMIC_TYPE_TMP_BUFFER);
         else
-            p = XREALLOC(b->msg, newSz, NULL, DYNAMIC_TYPE_TMP_BUFFER);
+            p = (byte*)XREALLOC(b->msg, cap, NULL, DYNAMIC_TYPE_TMP_BUFFER);
         if (p == NULL) return MEMORY_E;
-        b->msg = (byte*)p;
-        b->len = newSz;
+        b->msg = p;
+        b->len = cap;
     }
     XMEMCPY(b->msg + b->used, data, dataSz);
     b->used += dataSz;
@@ -95,12 +121,15 @@ static int hmacBufUpdate(TiHmacBuf *b, const byte* data, word32 dataSz)
 
 static void hmacBufFree(TiHmacBuf *b)
 {
-    if (b && b->msg) {
+    if (b == NULL) return;
+    if (b->msg != NULL) {
+        /* the generic path keeps K ^ ipad in the first block */
+        wc_ForceZero(b->msg, b->len);
         XFREE(b->msg, NULL, DYNAMIC_TYPE_TMP_BUFFER);
-        b->msg  = NULL;
-        b->used = 0;
-        b->len  = 0;
     }
+    b->msg  = NULL;
+    b->used = 0;
+    b->len  = 0;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -108,10 +137,13 @@ static void hmacBufFree(TiHmacBuf *b)
 /* ------------------------------------------------------------------------ */
 typedef struct {
     TiHmacBuf msg;
-    byte      rawKey[WC_HMAC_BLOCK_SIZE];
+    byte      rawKey[TI_HMAC_MAX_BLOCK];  /* key, hashed if > block, zero-padded
+                                           * logically to blockSize */
     word32    rawKeySz;
+    word32    maxMsg;                     /* DTHE limit for the buffer */
     uint32_t  algoType;
     byte      blockSize;
+    byte      useHwHmac;                  /* 1: SHA-256/512, 0: generic */
 } TiHmacCtx;
 
 /* ------------------------------------------------------------------------ */
@@ -158,6 +190,74 @@ static word32 algoDigestSz(uint32_t algoType)
     }
 }
 
+static word32 algoMaxLen(uint32_t algoType)
+{
+    return (algoType == DTHE_SHA_ALGO_SHA256) ? TI_SHA256_MAX_LEN
+                                              : TI_SHA512_MAX_LEN;
+}
+
+/* ------------------------------------------------------------------------ */
+/* Helper: DTHE one-shot hash (plain SHA). Resets the driver on failure.    */
+/* ------------------------------------------------------------------------ */
+static int hmacHashOneShot(uint32_t algo, const byte* data, word32 dataSz,
+                           byte* digest)
+{
+    DTHE_SHA_Params p;
+    DTHE_Handle h;
+    byte*    tmp   = NULL;
+    uint32_t dummy = 0;
+    uint32_t rc;
+
+    if (dataSz > algoMaxLen(algo)) return BUFFER_E;
+    if (!wolfSSL_TI_CCMInit()) return WC_HW_E;
+    h = (DTHE_Handle)wolfSSL_TI_getDtheHandle();
+    if (h == NULL) return WC_HW_E;
+
+    if (dataSz > 0 && (((uintptr_t)data & 3U) != 0U)) {
+        tmp = (byte*)XMALLOC(dataSz, NULL, DYNAMIC_TYPE_TMP_BUFFER);
+        if (tmp == NULL) return MEMORY_E;
+        XMEMCPY(tmp, data, dataSz);
+        data = tmp;
+    }
+    if (dataSz == 0)
+        data = (const byte*)&dummy;
+
+    XMEMSET(&p, 0, sizeof(p));
+    p.algoType      = algo;
+    p.ptrDataBuffer = (uint32_t*)(uintptr_t)SOC_virtToPhy((void*)data);
+    p.dataLenBytes  = dataSz;
+
+    wolfSSL_TI_lockCCM();
+    rc = DTHE_SHA_compute(h, &p, TRUE);
+    if (rc != DTHE_SHA_RETURN_SUCCESS)
+        (void)DTHE_SHA_open(h);          /* B16: clear "in progress" flag */
+    wolfSSL_TI_unlockCCM();
+
+    if (tmp != NULL) {
+        wc_ForceZero(tmp, dataSz);
+        XFREE(tmp, NULL, DYNAMIC_TYPE_TMP_BUFFER);
+    }
+    if (rc != DTHE_SHA_RETURN_SUCCESS) return WC_HW_E;
+
+    XMEMCPY(digest, p.digest, algoDigestSz(algo));
+    return 0;
+}
+
+/* ------------------------------------------------------------------------ */
+/* Generic path: reserve the ipad block at the start of the buffer          */
+/* ------------------------------------------------------------------------ */
+static int hmacEnsurePrefix(TiHmacCtx* ctx)
+{
+    byte zero[TI_HMAC_MAX_BLOCK];
+    int ret = 0;
+
+    if (!ctx->useHwHmac && ctx->msg.used == 0) {
+        XMEMSET(zero, 0, sizeof(zero));
+        ret = hmacBufUpdate(&ctx->msg, zero, ctx->blockSize, ctx->maxMsg);
+    }
+    return ret;
+}
+
 /* ------------------------------------------------------------------------ */
 /* wc_HmacSetKey                                                            */
 /* ------------------------------------------------------------------------ */
@@ -166,6 +266,7 @@ int wc_HmacSetKey(Hmac* hmac, int type, const byte* key, word32 length)
     TiHmacCtx *ctx;
     uint32_t algo;
     byte blk;
+    int ret;
 
     if (hmac == NULL) return BAD_FUNC_ARG;
     if (key == NULL && length != 0) return BAD_FUNC_ARG;
@@ -173,35 +274,34 @@ int wc_HmacSetKey(Hmac* hmac, int type, const byte* key, word32 length)
     if (!wolfSSL_TI_CCMInit()) return WC_HW_E;
 
     if (hmac->heap != NULL) {
-        XFREE(hmac->heap, NULL, DYNAMIC_TYPE_TMP_BUFFER);
-        hmac->heap = NULL;
+        wc_HmacFree(hmac);          /* frees the previous TiHmacCtx */
     }
 
     ctx = (TiHmacCtx*)XMALLOC(sizeof(TiHmacCtx), NULL, DYNAMIC_TYPE_TMP_BUFFER);
     if (ctx == NULL) return MEMORY_E;
     XMEMSET(ctx, 0, sizeof(*ctx));
+    hmacBufInit(&ctx->msg);
 
     ctx->algoType  = algo;
     ctx->blockSize = blk;
-    ctx->rawKeySz  = length > blk ? blk : length;
-    XMEMCPY(ctx->rawKey, key, ctx->rawKeySz);
+    ctx->maxMsg    = algoMaxLen(algo);
+    ctx->useHwHmac = (algo == DTHE_SHA_ALGO_SHA256 ||
+                      algo == DTHE_SHA_ALGO_SHA512) ? 1 : 0;
+
     if (length > blk) {
-        DTHE_SHA_Params p;
-        DTHE_Handle h = (DTHE_Handle)wolfSSL_TI_getDtheHandle();
-        if (h == NULL) { XFREE(ctx, NULL, DYNAMIC_TYPE_TMP_BUFFER); return WC_HW_E; }
-        XMEMSET(&p, 0, sizeof(p));
-        p.algoType      = algo;
-        p.ptrDataBuffer = (uint32_t*)(uintptr_t)SOC_virtToPhy((void*)key);
-        p.dataLenBytes  = length;
-        wolfSSL_TI_lockCCM();
-        if (DTHE_SHA_compute(h, &p, TRUE) != DTHE_SHA_RETURN_SUCCESS) {
-            wolfSSL_TI_unlockCCM();
+        /* RFC 2104: keys longer than the block size are hashed first */
+        ret = hmacHashOneShot(algo, key, length, ctx->rawKey);
+        if (ret != 0) {
+            wc_ForceZero(ctx, sizeof(*ctx));
             XFREE(ctx, NULL, DYNAMIC_TYPE_TMP_BUFFER);
-            return WC_HW_E;
+            return ret;
         }
-        wolfSSL_TI_unlockCCM();
         ctx->rawKeySz = algoDigestSz(algo);
-        XMEMCPY(ctx->rawKey, p.digest, ctx->rawKeySz);
+    }
+    else {
+        ctx->rawKeySz = length;
+        if (length > 0)
+            XMEMCPY(ctx->rawKey, key, length);
     }
 
     hmac->heap      = ctx;
@@ -216,46 +316,112 @@ int wc_HmacSetKey(Hmac* hmac, int type, const byte* key, word32 length)
 int wc_HmacUpdate(Hmac* hmac, const byte* msg, word32 length)
 {
     TiHmacCtx *ctx;
+    int ret;
+
     if (hmac == NULL || hmac->heap == NULL) return BAD_FUNC_ARG;
     ctx = (TiHmacCtx*)hmac->heap;
-    return hmacBufUpdate(&ctx->msg, msg, length);
+    if (length == 0) return 0;
+    ret = hmacEnsurePrefix(ctx);
+    if (ret != 0) return ret;
+    return hmacBufUpdate(&ctx->msg, msg, length, ctx->maxMsg);
 }
 
 /* ------------------------------------------------------------------------ */
 /* wc_HmacFinal                                                             */
 /* ------------------------------------------------------------------------ */
-int wc_HmacFinal(Hmac* hmac, byte* hash)
+static int hmacFinalHw(TiHmacCtx* ctx, byte* hash)
 {
     DTHE_SHA_Params p;
     DTHE_Handle h;
-    TiHmacCtx *ctx;
-    int ret;
+    uint32_t dummy = 0;
+    uint32_t rc;
+    byte*    tmp = NULL;
+    const byte* data = ctx->msg.msg;
 
-    if (hmac == NULL || hmac->heap == NULL) return BAD_FUNC_ARG;
-    ctx = (TiHmacCtx*)hmac->heap;
-    h   = (DTHE_Handle)wolfSSL_TI_getDtheHandle();
-    if (h == NULL) { ret = WC_HW_E; goto out; }
+    if (!wolfSSL_TI_CCMInit()) return WC_HW_E;
+    h = (DTHE_Handle)wolfSSL_TI_getDtheHandle();
+    if (h == NULL) return WC_HW_E;
+
+    if (ctx->msg.used == 0)
+        data = (const byte*)&dummy;
+    else if (((uintptr_t)data & 3U) != 0U) {   /* heap data: not expected */
+        tmp = (byte*)XMALLOC(ctx->msg.used, NULL, DYNAMIC_TYPE_TMP_BUFFER);
+        if (tmp == NULL) return MEMORY_E;
+        XMEMCPY(tmp, data, ctx->msg.used);
+        data = tmp;
+    }
 
     XMEMSET(&p, 0, sizeof(p));
     p.algoType      = ctx->algoType;
-    p.ptrDataBuffer = (uint32_t*)(uintptr_t)SOC_virtToPhy((void*)ctx->msg.msg);
+    p.ptrDataBuffer = (uint32_t*)(uintptr_t)SOC_virtToPhy((void*)data);
     p.dataLenBytes  = ctx->msg.used;
     p.ptrKey        = (uint32_t*)ctx->rawKey;
     p.keySize       = ctx->rawKeySz;
 
     wolfSSL_TI_lockCCM();
-    ret = DTHE_HMACSHA_compute(h, &p);
+    rc = DTHE_HMACSHA_compute(h, &p);
+    if (rc != DTHE_SHA_RETURN_SUCCESS)
+        (void)DTHE_SHA_open(h);          /* B16 */
     wolfSSL_TI_unlockCCM();
 
-    if (ret != DTHE_SHA_RETURN_SUCCESS) {
-        ret = WC_HW_E;
-        goto out;
+    if (tmp != NULL) {
+        wc_ForceZero(tmp, ctx->msg.used);
+        XFREE(tmp, NULL, DYNAMIC_TYPE_TMP_BUFFER);
     }
+    if (rc != DTHE_SHA_RETURN_SUCCESS) {
+        wc_ForceZero(&p, sizeof(p));
+        return WC_HW_E;
+    }
+    XMEMCPY(hash, p.digest, algoDigestSz(ctx->algoType));
+    wc_ForceZero(&p, sizeof(p));
+    return 0;
+}
 
-    XMEMCPY(hash, p.digest, wc_HmacSizeByType(hmac->macType));
-    ret = 0;
+static int hmacFinalGeneric(TiHmacCtx* ctx, byte* hash)
+{
+    byte   outer[TI_HMAC_MAX_BLOCK + TI_HMAC_MAX_DIGEST];
+    byte   inner[TI_HMAC_MAX_DIGEST];
+    word32 blk = ctx->blockSize;
+    word32 dsz = algoDigestSz(ctx->algoType);
+    word32 i;
+    int ret;
 
-out:
+    ret = hmacEnsurePrefix(ctx);          /* empty message: ipad block only */
+    if (ret != 0) return ret;
+
+    /* inner = H((K ^ ipad) || msg) */
+    for (i = 0; i < blk; i++)
+        ctx->msg.msg[i] = (byte)((i < ctx->rawKeySz ? ctx->rawKey[i] : 0) ^ 0x36);
+    ret = hmacHashOneShot(ctx->algoType, ctx->msg.msg, ctx->msg.used, inner);
+    if (ret == 0) {
+        /* out = H((K ^ opad) || inner) */
+        for (i = 0; i < blk; i++)
+            outer[i] = (byte)((i < ctx->rawKeySz ? ctx->rawKey[i] : 0) ^ 0x5c);
+        XMEMCPY(outer + blk, inner, dsz);
+        ret = hmacHashOneShot(ctx->algoType, outer, blk + dsz, inner);
+        if (ret == 0)
+            XMEMCPY(hash, inner, dsz);
+    }
+    wc_ForceZero(outer, sizeof(outer));
+    wc_ForceZero(inner, sizeof(inner));
+    return ret;
+}
+
+int wc_HmacFinal(Hmac* hmac, byte* hash)
+{
+    TiHmacCtx *ctx;
+    int ret;
+
+    if (hmac == NULL || hmac->heap == NULL || hash == NULL)
+        return BAD_FUNC_ARG;
+    ctx = (TiHmacCtx*)hmac->heap;
+
+    if (ctx->useHwHmac)
+        ret = hmacFinalHw(ctx, hash);
+    else
+        ret = hmacFinalGeneric(ctx, hash);
+
+    /* The key stays set (wolfSSL allows a new Update/Final cycle). */
     hmacBufFree(&ctx->msg);
     return ret;
 }
@@ -268,7 +434,12 @@ int wc_HmacInit(Hmac* hmac, void* heap, int devId)
     if (hmac == NULL) return BAD_FUNC_ARG;
     XMEMSET(hmac, 0, sizeof(*hmac));
     hmac->heap = NULL;
-    (void)heap; (void)devId;
+    (void)heap;
+#ifdef WOLF_CRYPTO_CB
+    hmac->devId = devId;
+#else
+    (void)devId;
+#endif
     return 0;
 }
 
@@ -288,12 +459,15 @@ int wc_HmacCopy(Hmac* src, Hmac* dst)
     if (dc == NULL) return MEMORY_E;
     XMEMCPY(dc, sc, sizeof(TiHmacCtx));
 
-    dc->msg.msg  = NULL;
-    dc->msg.used = 0;
-    dc->msg.len  = 0;
+    hmacBufInit(&dc->msg);
     if (sc->msg.msg != NULL && sc->msg.used > 0) {
-        ret = hmacBufUpdate(&dc->msg, sc->msg.msg, sc->msg.used);
-        if (ret != 0) { XFREE(dc, NULL, DYNAMIC_TYPE_TMP_BUFFER); return ret; }
+        ret = hmacBufUpdate(&dc->msg, sc->msg.msg, sc->msg.used, sc->maxMsg);
+        if (ret != 0) {
+            hmacBufFree(&dc->msg);
+            wc_ForceZero(dc, sizeof(*dc));
+            XFREE(dc, NULL, DYNAMIC_TYPE_TMP_BUFFER);
+            return ret;
+        }
     }
 
     XMEMCPY(dst, src, sizeof(*dst));
@@ -310,6 +484,7 @@ void wc_HmacFree(Hmac* hmac)
         TiHmacCtx *ctx = (TiHmacCtx*)hmac->heap;
         if (ctx) {
             hmacBufFree(&ctx->msg);
+            wc_ForceZero(ctx, sizeof(*ctx));       /* contains the HMAC key */
             XFREE(ctx, NULL, DYNAMIC_TYPE_TMP_BUFFER);
         }
         hmac->heap = NULL;
@@ -340,7 +515,7 @@ int wc_HmacSizeByType(int type)
     #if defined(WOLFSSL_SHA512)
         case WC_SHA512:  return WC_SHA512_DIGEST_SIZE;
     #endif
-        default:         return 0;
+        default:         return BAD_FUNC_ARG;   /* as hmac.c */
     }
 }
 

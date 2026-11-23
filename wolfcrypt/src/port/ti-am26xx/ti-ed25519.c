@@ -26,8 +26,9 @@
 
 #include <wolfssl/wolfcrypt/settings.h>
 #include <wolfssl/wolfcrypt/types.h>
+#include "ti-am26xx.h"
 
-#if defined(WOLFSSL_TI_CRYPT) && defined(HAVE_ED25519)
+#if defined(WOLFSSL_TI_ED25519) && defined(HAVE_ED25519)
 
 #ifdef __cplusplus
     extern "C" {
@@ -39,7 +40,6 @@
 #include <wolfssl/wolfcrypt/ed25519.h>
 #include <wolfssl/wolfcrypt/random.h>
 #include <wolfssl/wolfcrypt/port/ti/ti-ccm.h>
-#include "ti-am26xx.h"
 
 #ifdef NO_INLINE
     #include <wolfssl/wolfcrypt/misc.h>
@@ -48,9 +48,7 @@
     #include <wolfcrypt/src/misc.c>
 #endif
 
-#ifdef WOLF_CRYPTO_CB
-    #include <wolfssl/wolfcrypt/cryptocb.h>
-#endif
+#include <wolfssl/wolfcrypt/cryptocb.h>
 
 #include <security_common/drivers/crypto/asym_crypt.h>
 #include <security_common/drivers/crypto/dthe/dthe.h>
@@ -106,6 +104,31 @@ static AsymCrypt_Return_t tiEd25519Sha512(uint8_t* in, uint32_t len,
         digest[i + 3] = (uint8_t)((w >> 24) & 0xFF);
     }
     return ASYM_CRYPT_RETURN_SUCCESS;
+}
+
+/* 1 if s (second half of sig, little endian) is below the group order L.
+ * Same check as ed25519.c, which runs it only after the crypto callback. A
+ * scalar of L reduces to 0, and on that error the TIFS PKA driver
+ * (PKA_ECMontMulX) polls for success forever, hanging the HSM. */
+static int tiEd25519SigSInRange(const byte* sig)
+{
+    /* ed25519 order in little endian. */
+    static const byte order[ED25519_KEY_SIZE] = {
+        0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58,
+        0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10
+    };
+    const byte* s = sig + ED25519_KEY_SIZE;
+    int i;
+
+    for (i = ED25519_KEY_SIZE - 1; i >= 0; i--) {
+        if (s[i] > order[i])
+            return 0;
+        if (s[i] < order[i])
+            return 1;
+    }
+    return 0;   /* equal to the order */
 }
 
 /* Copy a driver signature (R || s, 32 + 32 bytes) into the caller buffer. */
@@ -164,6 +187,9 @@ static int tiEd25519DoMakePub(ed25519_key* key, byte* pubKey, word32 pubKeySz)
     if (!key->privKeySet)
         return ECC_PRIV_KEY_E;
 
+    /* The SHA-512 callback needs the DTHE handle. */
+    if (!wolfSSL_TI_CCMInit())
+        return WC_HW_E;
     h = wolfSSL_TI_getAsymCryptHandle();
     if (h == NULL)
         return WC_HW_E;
@@ -238,6 +264,9 @@ static int tiEd25519DoSign(const byte* in, word32 inLen, byte* out,
     }
     *outLen = ED25519_SIG_SIZE;
 
+    /* The SHA-512 callback needs the DTHE handle. */
+    if (!wolfSSL_TI_CCMInit())
+        return WC_HW_E;
     h = wolfSSL_TI_getAsymCryptHandle();
     if (h == NULL)
         return WC_HW_E;
@@ -290,6 +319,12 @@ static int tiEd25519DoVerify(const byte* sig, word32 sigLen, const byte* msg,
     /* default to invalid signature */
     *res = 0;
 
+    if (!tiEd25519SigSInRange(sig))
+        return BAD_FUNC_ARG;    /* as ed25519.c */
+
+    /* The SHA-512 callback needs the DTHE handle. */
+    if (!wolfSSL_TI_CCMInit())
+        return WC_HW_E;
     h = wolfSSL_TI_getAsymCryptHandle();
     if (h == NULL)
         return WC_HW_E;
@@ -313,7 +348,9 @@ static int tiEd25519DoVerify(const byte* sig, word32 sigLen, const byte* msg,
 
     if (st == ASYM_CRYPT_RETURN_SUCCESS)
         *res = 1;
-    else if (st != ASYM_CRYPT_RETURN_FAILURE)
+    else if (st == ASYM_CRYPT_RETURN_FAILURE)
+        return SIG_VERIFY_E;    /* as ed25519.c: bad signature is an error */
+    else
         return WC_HW_E;
 
     return 0;
@@ -337,6 +374,9 @@ static int tiEd25519DoCheckKey(ed25519_key* key)
     if (!key->privKeySet)
         return WC_NO_ERR_TRACE(CRYPTOCB_UNAVAILABLE);
 
+    /* The SHA-512 callback needs the DTHE handle. */
+    if (!wolfSSL_TI_CCMInit())
+        return WC_HW_E;
     h = wolfSSL_TI_getAsymCryptHandle();
     if (h == NULL)
         return WC_HW_E;
@@ -359,19 +399,14 @@ static int tiEd25519DoCheckKey(ed25519_key* key)
 }
 
 /* ------------------------------------------------------------------------ */
-/* WOLF_CRYPTO_CB device                                                     */
+/* WOLF_CRYPTO_CB handler (called by the dispatcher in ti-pka.c)             */
 /* ------------------------------------------------------------------------ */
-#ifdef WOLF_CRYPTO_CB
 
-static int wolfSSL_TI_Ed25519CryptoCb(int devId, struct wc_CryptoInfo* info,
-                                      void* ctx)
+int wolfSSL_TI_PkaEd25519Cb(struct wc_CryptoInfo* info)
 {
     int ret = WC_NO_ERR_TRACE(CRYPTOCB_UNAVAILABLE);
 
-    (void)devId;
-    (void)ctx;
-
-    if (info == NULL)
+    if (info == NULL || info->algo_type != WC_ALGO_TYPE_PK)
         return ret;
 
     switch (info->pk.type) {
@@ -406,22 +441,15 @@ static int wolfSSL_TI_Ed25519CryptoCb(int devId, struct wc_CryptoInfo* info,
     return ret;
 }
 
-#endif /* WOLF_CRYPTO_CB */
-
+/* Deprecated wrapper: kept for compatibility, identical to
+ * wolfSSL_TI_PkaRegister(). Call only one of them. */
 int wolfSSL_TI_Ed25519Register(int devId)
 {
-#ifdef WOLF_CRYPTO_CB
-    if (devId == INVALID_DEVID)
-        return BAD_FUNC_ARG;
-    return wc_CryptoCb_RegisterDevice(devId, wolfSSL_TI_Ed25519CryptoCb, NULL);
-#else
-    (void)devId;
-    return NOT_COMPILED_IN;
-#endif
+    return wolfSSL_TI_PkaRegister(devId);
 }
 
 #ifdef __cplusplus
     } /* extern "C" */
 #endif
 
-#endif /* WOLFSSL_TI_CRYPT && HAVE_ED25519 */
+#endif /* WOLFSSL_TI_ED25519 && HAVE_ED25519 */

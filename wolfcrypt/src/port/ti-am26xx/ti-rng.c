@@ -1,4 +1,4 @@
-/* port/ti/ti-rng.c
+/* port/ti-am26xx/ti-rng.c
  *
  * Copyright (C) 2006-2026 wolfSSL Inc.
  *
@@ -26,8 +26,9 @@
 
 #include <wolfssl/wolfcrypt/settings.h>
 #include <wolfssl/wolfcrypt/types.h>
+#include "ti-am26xx.h"
 
-#if defined(WOLFSSL_TI_CRYPT) && !defined(WC_NO_RNG)
+#if defined(WOLFSSL_TI_RNG) && !defined(WC_NO_RNG)
 
 #ifdef __cplusplus
     extern "C" {
@@ -36,244 +37,61 @@
 #include <stdint.h>
 
 #include <wolfssl/wolfcrypt/error-crypt.h>
-#include <wolfssl/wolfcrypt/random.h>
-#include <wolfssl/wolfcrypt/port/ti/ti-ccm.h>
-#include "ti-am26xx.h"
-#include <wolfssl/wolfcrypt/logging.h>
+
+#ifdef NO_INLINE
+    #include <wolfssl/wolfcrypt/misc.h>
+#else
+    #define WOLFSSL_MISC_INCLUDED
+    #include <wolfcrypt/src/misc.c>
+#endif
 
 #include <crypto/rng/rng.h>
 
-/* ------------------------------------------------------------------------ */
-/* Static RNG handle — opened once, persists across WC_RNG lifecycles.      */
-/* The TRNG/DRBG hardware is a system resource.                             */
-/* ------------------------------------------------------------------------ */
-static RNG_Handle gRngHandle = NULL;
+/* ---- Seed source ---- */
 
-/* ------------------------------------------------------------------------ */
-/* Internal: open & setup the TI RNG on first use                           */
-/* ------------------------------------------------------------------------ */
-static int tiRngEnsureInit(void)
+/* Fill output with sz bytes from the TRNG. Returns 0 on success.
+ * Used as CUSTOM_RAND_GENERATE_SEED (seeds Hash_DRBG) or, without SHA-256,
+ * as CUSTOM_RAND_GENERATE_BLOCK. */
+int wolfSSL_TI_GenerateSeed(unsigned char* output, unsigned int sz)
 {
-    if (gRngHandle != NULL)
-        return 0;
-
-    if (!wolfSSL_TI_CCMInit())
-        return WC_HW_E;
-
-    gRngHandle = RNG_open(0);
-    if (gRngHandle == NULL)
-        return WC_HW_E;
-
-    if (RNG_setup(gRngHandle) != RNG_RETURN_SUCCESS) {
-        RNG_close(gRngHandle);
-        gRngHandle = NULL;
-        return WC_HW_E;
-    }
-
-    return 0;
-}
-
-/* ------------------------------------------------------------------------ */
-/* wc_InitRng                                                               */
-/* ------------------------------------------------------------------------ */
-WOLFSSL_ABI
-int wc_InitRng(WC_RNG* rng)
-{
-    return wc_InitRng_ex(rng, NULL, INVALID_DEVID);
-}
-
-/* ------------------------------------------------------------------------ */
-/* wc_InitRng_ex                                                            */
-/* ------------------------------------------------------------------------ */
-int wc_InitRng_ex(WC_RNG* rng, void* heap, int devId)
-{
-    if (rng == NULL) return BAD_FUNC_ARG;
-
-    (void)devId;
-
-    XMEMSET(rng, 0, sizeof(*rng));
-    rng->heap   = heap;
-    rng->status = WC_DRBG_NOT_INIT;
-
-    if (tiRngEnsureInit() != 0)
-        return WC_HW_E;
-
-    rng->status = WC_DRBG_OK;
-    return 0;
-}
-
-/* ------------------------------------------------------------------------ */
-/* wc_InitRngNonce                                                          */
-/* ------------------------------------------------------------------------ */
-int wc_InitRngNonce(WC_RNG* rng, byte* nonce, word32 nonceSz)
-{
-    (void)nonce;
-    (void)nonceSz;
-    return wc_InitRng_ex(rng, NULL, INVALID_DEVID);
-}
-
-/* ------------------------------------------------------------------------ */
-/* wc_InitRngNonce_ex                                                       */
-/* ------------------------------------------------------------------------ */
-int wc_InitRngNonce_ex(WC_RNG* rng, byte* nonce, word32 nonceSz,
-                       void* heap, int devId)
-{
-    (void)nonce;
-    (void)nonceSz;
-    return wc_InitRng_ex(rng, heap, devId);
-}
-
-/* ------------------------------------------------------------------------ */
-/* wc_RNG_GenerateBlock                                                     */
-/* ------------------------------------------------------------------------ */
-WOLFSSL_ABI
-int wc_RNG_GenerateBlock(WC_RNG* rng, byte* output, word32 sz)
-{
-    uint32_t buf[4];
-
-    if (rng == NULL || output == NULL)
-        return BAD_FUNC_ARG;
-    if (sz == 0)
-        return 0;
-    if (gRngHandle == NULL)
-        return WC_HW_E;
-
-    while (sz > 0) {
-        word32 copySz;
-
-        wolfSSL_TI_lockCCM();
-        if (RNG_read(gRngHandle, buf) != RNG_RETURN_SUCCESS) {
-            wolfSSL_TI_unlockCCM();
-            return WC_HW_E;
-        }
-        wolfSSL_TI_unlockCCM();
-
-        copySz = (sz > 16) ? 16 : sz;
-        XMEMCPY(output, (byte*)buf, copySz);
-        output += copySz;
-        sz    -= copySz;
-    }
-
-    return 0;
-}
-
-/* ------------------------------------------------------------------------ */
-/* wc_RNG_GenerateByte                                                      */
-/* ------------------------------------------------------------------------ */
-int wc_RNG_GenerateByte(WC_RNG* rng, byte* b)
-{
-    return wc_RNG_GenerateBlock(rng, b, 1);
-}
-
-/* ------------------------------------------------------------------------ */
-/* wc_FreeRng                                                               */
-/* ------------------------------------------------------------------------ */
-int wc_FreeRng(WC_RNG* rng)
-{
-    if (rng)
-        rng->status = WC_DRBG_NOT_INIT;
-    return 0;
-}
-
-/* ------------------------------------------------------------------------ */
-/* wc_rng_new                                                               */
-/* ------------------------------------------------------------------------ */
-WOLFSSL_ABI
-WC_RNG* wc_rng_new(byte* nonce, word32 nonceSz, void* heap)
-{
-    WC_RNG* rng;
-
-    (void)nonce;
-    (void)nonceSz;
-
-    rng = (WC_RNG*)XMALLOC(sizeof(WC_RNG), heap, DYNAMIC_TYPE_RNG);
-    if (rng == NULL) return NULL;
-
-    if (wc_InitRng_ex(rng, heap, INVALID_DEVID) != 0) {
-        XFREE(rng, heap, DYNAMIC_TYPE_RNG);
-        return NULL;
-    }
-
-    return rng;
-}
-
-/* ------------------------------------------------------------------------ */
-/* wc_rng_new_ex                                                            */
-/* ------------------------------------------------------------------------ */
-int wc_rng_new_ex(WC_RNG** rng, byte* nonce, word32 nonceSz,
-                  void* heap, int devId)
-{
-    (void)nonce;
-    (void)nonceSz;
-
-    if (rng == NULL) return BAD_FUNC_ARG;
-
-    *rng = (WC_RNG*)XMALLOC(sizeof(WC_RNG), heap, DYNAMIC_TYPE_RNG);
-    if (*rng == NULL) return MEMORY_E;
-
-    if (wc_InitRng_ex(*rng, heap, devId) != 0) {
-        XFREE(*rng, heap, DYNAMIC_TYPE_RNG);
-        *rng = NULL;
-        return WC_HW_E;
-    }
-
-    return 0;
-}
-
-/* ------------------------------------------------------------------------ */
-/* wc_rng_free                                                              */
-/* ------------------------------------------------------------------------ */
-WOLFSSL_ABI
-void wc_rng_free(WC_RNG* rng)
-{
-    if (rng) {
-        wc_FreeRng(rng);
-        XFREE(rng, rng->heap, DYNAMIC_TYPE_RNG);
-        (void)rng;
-    }
-}
-
-/* ------------------------------------------------------------------------ */
-/* wc_GenerateSeed                                                          */
-/* ------------------------------------------------------------------------ */
-int wc_GenerateSeed(OS_Seed* os, byte* output, word32 sz)
-{
+    int ret = 0;
     RNG_Handle h;
 
-    if (os == NULL || output == NULL)
+    if (output == NULL)
         return BAD_FUNC_ARG;
     if (sz == 0)
         return 0;
 
-    (void)os;
-
-    if (tiRngEnsureInit() != 0)
+    /* Shared with the PKA (gRngHandle); opened once, takes the TI lock
+     * itself, so it must be called before we lock. */
+    h = (RNG_Handle)wolfSSL_TI_getRngHandle();
+    if (h == NULL)
         return WC_HW_E;
 
-    h = gRngHandle;
+    wolfSSL_TI_lockCCM();
 
-    while (sz > 0) {
-        uint32_t buf[4];
-        word32 copySz;
+    while (ret == 0 && sz > 0) {
+        uint32_t w[4];
+        unsigned int n = (sz > (unsigned int)sizeof(w)) ?
+                         (unsigned int)sizeof(w) : sz;
 
-        wolfSSL_TI_lockCCM();
-        if (RNG_read(h, buf) != RNG_RETURN_SUCCESS) {
-            wolfSSL_TI_unlockCCM();
-            return WC_HW_E;
+        if (RNG_read(h, w) != RNG_RETURN_SUCCESS) {
+            ret = WC_HW_E;
         }
-        wolfSSL_TI_unlockCCM();
-
-        copySz = (sz > 16) ? 16 : sz;
-        XMEMCPY(output, (byte*)buf, copySz);
-        output += copySz;
-        sz    -= copySz;
+        else {
+            XMEMCPY(output, w, n);
+            output += n;
+            sz     -= n;
+        }
+        ForceZero(w, sizeof(w));
     }
 
-    return 0;
+    wolfSSL_TI_unlockCCM();
+    return ret;
 }
 
 #ifdef __cplusplus
     } /* extern "C" */
 #endif
 
-#endif /* WOLFSSL_TI_CRYPT && !WC_NO_RNG */
+#endif /* WOLFSSL_TI_RNG && !WC_NO_RNG */

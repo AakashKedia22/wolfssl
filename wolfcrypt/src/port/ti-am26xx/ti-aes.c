@@ -25,36 +25,22 @@
 #endif
 
 #include <wolfssl/wolfcrypt/settings.h>
+#include <wolfssl/wolfcrypt/types.h>
+#include "ti-am26xx.h"
 
-#if (defined(WOLFSSL_TI_CRYPT) && !defined(NO_AES)) || \
-    (defined(WOLFSSL_TI_HASH) && !defined(NO_HMAC))
+#if !defined(NO_AES) && defined(WOLFSSL_TI_CRYPT)
 
 #include <stdbool.h>
 #include <stdint.h>
 
 #include <wolfssl/wolfcrypt/port/ti/ti-ccm.h>
-#include "ti-am26xx.h"
-
-#ifndef SINGLE_THREADED
-#include <wolfssl/wolfcrypt/wc_port.h>
-#endif
 
 #include <security_common/drivers/crypto/dthe/dthe.h>
 #include <security_common/drivers/crypto/dthe/dthe_aes.h>
-#include <security_common/drivers/crypto/dthe/dthe_sha.h>
 #include <drivers/soc.h>
-
-#if defined(WOLFSSL_TI_CRYPT) && !defined(TI_DUMMY_BUILD)
-#include <security_common/drivers/crypto/asym_crypt.h>
-#endif
-
-#endif
-
-#if !defined(NO_AES) && defined(WOLFSSL_TI_CRYPT)
 
 #include <wolfssl/wolfcrypt/aes.h>
 #include <wolfssl/wolfcrypt/error-crypt.h>
-
 
 #ifdef NO_INLINE
     #include <wolfssl/wolfcrypt/misc.h>
@@ -63,109 +49,47 @@
     #include <wolfcrypt/src/misc.c>
 #endif
 
-#endif /* !NO_AES && WOLFSSL_TI_CRYPT */
-
-/* ------------------------------------------------------------------------ */
-/* DTHE init, handle, and mutex (shared with ti-hash.c/ti-hmac.c via         */
-/* ti-ccm.h) -- available whenever hardware AES or hardware hash is enabled */
-/* ------------------------------------------------------------------------ */
-#if defined(WOLFSSL_TI_CRYPT) || defined(WOLFSSL_TI_HASH)
-
-static DTHE_Handle gDtheHandle = NULL;
-static bool        gDtheInit   = false;
-
-#ifndef SINGLE_THREADED
-    static wolfSSL_Mutex gDtheMutex;
-#endif
-#ifndef TI_DUMMY_BUILD
-
-int wolfSSL_TI_CCMInit(void)
-{
-    if (gDtheInit)
-        return true;
-    gDtheInit = true;
-
-    DTHE_init();
-    gDtheHandle = DTHE_open(0);
-    if (gDtheHandle == NULL) {
-        gDtheInit = false;
-        return false;
-    }
-
-    if (DTHE_AES_open(gDtheHandle) != DTHE_AES_RETURN_SUCCESS) {
-        DTHE_close(gDtheHandle);
-        gDtheHandle = NULL;
-        gDtheInit = false;
-        return false;
-    }
-
-    if (DTHE_SHA_open(gDtheHandle) != DTHE_SHA_RETURN_SUCCESS) {
-        DTHE_AES_close(gDtheHandle);
-        DTHE_close(gDtheHandle);
-        gDtheHandle = NULL;
-        gDtheInit = false;
-        return false;
-    }
-
-#ifndef SINGLE_THREADED
-    if (wc_InitMutex(&gDtheMutex)) {
-        DTHE_SHA_close(gDtheHandle);
-        DTHE_AES_close(gDtheHandle);
-        DTHE_close(gDtheHandle);
-        gDtheHandle = NULL;
-        gDtheInit = false;
-        return false;
-    }
-#endif
-
-    return true;
-}
-
-void* wolfSSL_TI_getDtheHandle(void)
-{
-    return (void*)gDtheHandle;
-}
-
-#ifdef WOLFSSL_TI_CRYPT
-void* wolfSSL_TI_getAsymCryptHandle(void)
-{
-    static AsymCrypt_Handle gAsymHandle = NULL;
-
-    if (!wolfSSL_TI_CCMInit())
-        return NULL;
-
-    if (gAsymHandle == NULL) {
-        wolfSSL_TI_lockCCM();
-        if (gAsymHandle == NULL)
-            gAsymHandle = AsymCrypt_open(0);
-        wolfSSL_TI_unlockCCM();
-    }
-
-    return (void*)gAsymHandle;
-}
-#endif /* WOLFSSL_TI_CRYPT */
-
-#ifndef SINGLE_THREADED
-void wolfSSL_TI_lockCCM(void)
-{
-    wc_LockMutex(&gDtheMutex);
-}
-
-void wolfSSL_TI_unlockCCM(void)
-{
-    wc_UnLockMutex(&gDtheMutex);
-}
-#endif
-
-#endif /* TI_DUMMY_BUILD */
-
-#endif /* WOLFSSL_TI_CRYPT || WOLFSSL_TI_HASH */
-
-#if !defined(NO_AES) && defined(WOLFSSL_TI_CRYPT)
-
 /* ------------------------------------------------------------------------ */
 /* Helpers                                                                  */
 /* ------------------------------------------------------------------------ */
+
+/* Driver limits and tuning (TIFS 26.01 dthe_aes.c).
+ *
+ * The driver rejects any one-shot dataLenBytes / aadLength above
+ * DTHE_AES_MAX_DATA_LEN_BYTES (0xFFFFF) because the block count is kept in a
+ * uint16_t. ECB/CBC/CTR/CFB inputs are split into chunks of at most
+ * WOLFSSL_TI_AES_MAX_CHUNK bytes (a multiple of 16), carrying the IV or
+ * counter from chunk to chunk. GCM/CCM cannot be split (single tag), so
+ * ti-gcm.c / ti-ccm.c return BAD_FUNC_ARG above 0xFFFFF.
+ *
+ * Alignment: the driver reads and writes caller data through uint32_t*
+ * (word loops, and EDMA transfers with a 4-byte A-count), and every TI AES
+ * example aligns its buffers (32 bytes). A misaligned uint32_t access is
+ * undefined behaviour and the Cortex-M4 faults on unaligned LDM/STM/LDRD, so
+ * buffers that are not 4-byte aligned are bounced through a 32-byte aligned
+ * static buffer of WOLFSSL_TI_AES_BOUNCE_SZ bytes (used under the TI lock).
+ * The HSM M4 build uses CacheP_null, so 4-byte alignment is sufficient. */
+#define TI_AES_DRV_MAX_BYTES      0xFFFFFU
+
+#ifndef WOLFSSL_TI_AES_MAX_CHUNK
+    #define WOLFSSL_TI_AES_MAX_CHUNK 0xFFFF0U
+#endif
+#if (WOLFSSL_TI_AES_MAX_CHUNK == 0U) || \
+    ((WOLFSSL_TI_AES_MAX_CHUNK % 16U) != 0U) || \
+    (WOLFSSL_TI_AES_MAX_CHUNK > TI_AES_DRV_MAX_BYTES)
+    #error "WOLFSSL_TI_AES_MAX_CHUNK must be a non-zero multiple of 16 <= 0xFFFFF"
+#endif
+
+#ifndef WOLFSSL_TI_AES_BOUNCE_SZ
+    #define WOLFSSL_TI_AES_BOUNCE_SZ 256U
+#endif
+#if (WOLFSSL_TI_AES_BOUNCE_SZ == 0U) || ((WOLFSSL_TI_AES_BOUNCE_SZ % 16U) != 0U)
+    #error "WOLFSSL_TI_AES_BOUNCE_SZ must be a non-zero multiple of 16"
+#endif
+
+#define TI_AES_IS_ALIGNED4(p)  ((((uintptr_t)(p)) & 3U) == 0U)
+
+static ALIGN32 byte gTiAesBounce[WOLFSSL_TI_AES_BOUNCE_SZ];
 
 static uint8_t AesKeyLenToDthe(word32 keylen)
 {
@@ -177,7 +101,28 @@ static uint8_t AesKeyLenToDthe(word32 keylen)
     }
 }
 
-static int AesSetIV(Aes* aes, const byte* iv)
+/* Soft-reset the AES core and the driver-global stream state. Must be called
+ * with the TI lock held. Needed after any failed DTHE_AES_execute (the driver
+ * can be left with gStreamState == IN_PROGRESS, after which every later
+ * execute fails), see review B3. */
+static void AesResetLocked(DTHE_Handle h)
+{
+    (void)DTHE_AES_open(h);
+}
+
+/* Add `blocks` to the 128-bit big-endian counter (wraps like wolfSSL CTR). */
+static void AesCtrAdd(byte* ctr, word32 blocks)
+{
+    word32 carry = blocks;
+    int i;
+    for (i = WC_AES_BLOCK_SIZE - 1; (i >= 0) && (carry != 0U); i--) {
+        word32 s = (word32)ctr[i] + (carry & 0xFFU);
+        ctr[i] = (byte)s;
+        carry = (carry >> 8) + (s >> 8);
+    }
+}
+
+int wc_AesSetIV(Aes* aes, const byte* iv)
 {
     if (aes == NULL)
         return BAD_FUNC_ARG;
@@ -221,7 +166,7 @@ int wc_AesSetKey(Aes* aes, const byte* key, word32 len, const byte* iv, int dir)
     defined(WOLFSSL_AES_OFB) || defined(WOLFSSL_AES_XTS)
     aes->left = 0;
 #endif
-    return AesSetIV(aes, iv);
+    return wc_AesSetIV(aes, iv);
 }
 
 int wc_AesGetKeySize(Aes* aes, word32* keySize)
@@ -245,79 +190,140 @@ int wc_AesGetKeySize(Aes* aes, word32* keySize)
 }
 
 /* ------------------------------------------------------------------------ */
-/* Core AES one-shot helper                                                 */
+/* Core AES helper                                                          */
 /* ------------------------------------------------------------------------ */
 
-static int AesOneShot(Aes* aes, byte* out, const byte* in, word32 sz,
-                      uint32_t opType, uint32_t algoType)
+/* One driver call. TI lock must be held; in/out must be 4-byte aligned and
+ * n a multiple of 16 no larger than TI_AES_DRV_MAX_BYTES. The IV/counter is
+ * taken from aes->reg. Resets the driver on failure (B3). */
+static int AesExecLocked(Aes* aes, DTHE_Handle h, byte* out, const byte* in,
+                         word32 n, uint32_t opType, uint32_t algoType)
 {
     DTHE_AES_Params params;
-    DTHE_Handle h = (DTHE_Handle)wolfSSL_TI_getDtheHandle();
-
-    if (h == NULL) return WC_HW_E;
-    if ((aes == NULL) || (in == NULL) || (out == NULL)) return BAD_FUNC_ARG;
 
     XMEMSET(&params, 0, sizeof(params));
     params.algoType     = algoType;
     params.opType       = opType;
     params.ptrKey       = (uint32_t*)aes->key;
-    params.keyLen       = AesKeyLenToDthe(aes->keylen);
+    params.keyLen       = AesKeyLenToDthe((word32)aes->keylen);
     params.ptrIV        = (uint32_t*)aes->reg;
     params.ptrPlainTextData  = (uint32_t*)(uintptr_t)SOC_virtToPhy((void*)((opType == DTHE_AES_ENCRYPT) ? (byte*)in : out));
     params.ptrEncryptedData  = (uint32_t*)(uintptr_t)SOC_virtToPhy((void*)((opType == DTHE_AES_ENCRYPT) ? out : (byte*)in));
-    params.dataLenBytes = sz;
+    params.dataLenBytes = n;
     params.streamState  = DTHE_AES_ONE_SHOT_SUPPORT;
     params.modeSelect   = DTHE_AES_NO_MODE;
-
     if (algoType == DTHE_AES_CTR_MODE)
         params.counterWidth = DTHE_AES_CTR_WIDTH_128;
 
-    wolfSSL_TI_lockCCM();
-
-    if (opType == DTHE_AES_DECRYPT && algoType == DTHE_AES_CBC_MODE)
-        XMEMCPY(aes->tmp, in + sz - WC_AES_BLOCK_SIZE, WC_AES_BLOCK_SIZE);
-
     if (DTHE_AES_execute(h, &params) != DTHE_AES_RETURN_SUCCESS) {
-        wolfSSL_TI_unlockCCM();
+        AesResetLocked(h);
         return WC_HW_E;
     }
-    wolfSSL_TI_unlockCCM();
-
-    if (algoType == DTHE_AES_CBC_MODE) {
-        if (opType == DTHE_AES_ENCRYPT)
-            XMEMCPY(aes->reg, out + sz - WC_AES_BLOCK_SIZE, WC_AES_BLOCK_SIZE);
-        else
-            XMEMCPY(aes->reg, aes->tmp, WC_AES_BLOCK_SIZE);
-    }
-
-    if (algoType == DTHE_AES_CTR_MODE) {
-        do {
-            int i;
-            for (i = WC_AES_BLOCK_SIZE - 1; i >= 0; i--)
-                if (++((byte*)aes->reg)[i]) break;
-            sz -= WC_AES_BLOCK_SIZE;
-        } while ((int)sz > 0);
-    }
-
     return 0;
+}
+
+/* Runs ECB/CBC/CTR/CFB over sz bytes (sz must be a multiple of 16).
+ * - splits into <= WOLFSSL_TI_AES_MAX_CHUNK pieces (or bounce-buffer sized
+ *   pieces for misaligned buffers),
+ * - advances aes->reg (CBC/CFB: last ciphertext block, CTR: counter) after
+ *   every piece, so a failure leaves the IV at the last completed piece,
+ * - sz == 0 returns 0 before any pointer arithmetic (B2). */
+static int AesRun(Aes* aes, byte* out, const byte* in, word32 sz,
+                  uint32_t opType, uint32_t algoType)
+{
+    DTHE_Handle h = (DTHE_Handle)wolfSSL_TI_getDtheHandle();
+    word32 lastCt[WC_AES_BLOCK_SIZE / sizeof(word32)];
+    int ret = 0;
+    int chained = ((algoType == DTHE_AES_CBC_MODE) ||
+                   (algoType == DTHE_AES_CFB_MODE));
+
+    if ((aes == NULL) || (in == NULL) || (out == NULL))
+        return BAD_FUNC_ARG;
+    if (sz == 0)
+        return 0;
+    if ((sz % WC_AES_BLOCK_SIZE) != 0)
+        return BAD_LENGTH_E;
+    if (AesKeyLenToDthe((word32)aes->keylen) == 0)
+        return BAD_FUNC_ARG;
+    if (h == NULL)
+        return WC_HW_E;
+
+    while ((ret == 0) && (sz > 0)) {
+        int bounce = !(TI_AES_IS_ALIGNED4(in) && TI_AES_IS_ALIGNED4(out));
+        word32 n = bounce ? (word32)WOLFSSL_TI_AES_BOUNCE_SZ
+                          : (word32)WOLFSSL_TI_AES_MAX_CHUNK;
+        if (n > sz)
+            n = sz;
+
+        /* Chaining value for decrypt is the last ciphertext block; save it
+         * before the call because in may alias out. */
+        if (chained && (opType == DTHE_AES_DECRYPT))
+            XMEMCPY(lastCt, in + n - WC_AES_BLOCK_SIZE, WC_AES_BLOCK_SIZE);
+
+        wolfSSL_TI_lockCCM();
+        if (bounce) {
+            XMEMCPY(gTiAesBounce, in, n);
+            ret = AesExecLocked(aes, h, gTiAesBounce, gTiAesBounce, n,
+                                opType, algoType);
+            if (ret == 0)
+                XMEMCPY(out, gTiAesBounce, n);
+            ForceZero(gTiAesBounce, n);
+        }
+        else {
+            ret = AesExecLocked(aes, h, out, in, n, opType, algoType);
+        }
+        wolfSSL_TI_unlockCCM();
+        if (ret != 0)
+            break;
+
+        if (chained) {
+            if (opType == DTHE_AES_ENCRYPT)
+                XMEMCPY(aes->reg, out + n - WC_AES_BLOCK_SIZE,
+                        WC_AES_BLOCK_SIZE);
+            else
+                XMEMCPY(aes->reg, lastCt, WC_AES_BLOCK_SIZE);
+        }
+        else if (algoType == DTHE_AES_CTR_MODE) {
+            AesCtrAdd((byte*)aes->reg, n / WC_AES_BLOCK_SIZE);
+        }
+
+        in  += n;
+        out += n;
+        sz  -= n;
+    }
+    return ret;
 }
 
 /* ======================================================================== */
 /* CBC                                                                      */
 /* ======================================================================== */
 
+/* Matches software aes.c: length is rounded down to whole blocks unless
+ * WOLFSSL_AES_CBC_LENGTH_CHECKS is defined (then BAD_LENGTH_E). */
+static int AesCbcCommon(Aes* aes, byte* out, const byte* in, word32 sz,
+                        uint32_t opType)
+{
+    if ((aes == NULL) || (out == NULL) || (in == NULL))
+        return BAD_FUNC_ARG;
+    if (sz == 0)
+        return 0;
+#ifdef WOLFSSL_AES_CBC_LENGTH_CHECKS
+    if ((sz % WC_AES_BLOCK_SIZE) != 0)
+        return BAD_LENGTH_E;
+#else
+    sz -= sz % WC_AES_BLOCK_SIZE;
+#endif
+    return AesRun(aes, out, in, sz, opType, DTHE_AES_CBC_MODE);
+}
+
 int wc_AesCbcEncrypt(Aes* aes, byte* out, const byte* in, word32 sz)
 {
-    if (sz % WC_AES_BLOCK_SIZE)
-        return BAD_FUNC_ARG;
-    return AesOneShot(aes, out, in, sz, DTHE_AES_ENCRYPT, DTHE_AES_CBC_MODE);
+    return AesCbcCommon(aes, out, in, sz, DTHE_AES_ENCRYPT);
 }
 
 int wc_AesCbcDecrypt(Aes* aes, byte* out, const byte* in, word32 sz)
 {
-    if (sz % WC_AES_BLOCK_SIZE)
-        return BAD_FUNC_ARG;
-    return AesOneShot(aes, out, in, sz, DTHE_AES_DECRYPT, DTHE_AES_CBC_MODE);
+    return AesCbcCommon(aes, out, in, sz, DTHE_AES_DECRYPT);
 }
 
 /* ======================================================================== */
@@ -325,14 +331,24 @@ int wc_AesCbcDecrypt(Aes* aes, byte* out, const byte* in, word32 sz)
 /* ======================================================================== */
 
 #ifdef HAVE_AES_ECB
+/* B1: a length that is not a multiple of 16 is rejected (the driver copies a
+ * whole 16-byte block for a partial tail and would overflow out). */
 int wc_AesEcbEncrypt(Aes* aes, byte* out, const byte* in, word32 sz)
 {
-    return AesOneShot(aes, out, in, sz, DTHE_AES_ENCRYPT, DTHE_AES_ECB_MODE);
+    if ((in == NULL) || (out == NULL) || (aes == NULL))
+        return BAD_FUNC_ARG;
+    if ((sz % WC_AES_BLOCK_SIZE) != 0)
+        return BAD_LENGTH_E;
+    return AesRun(aes, out, in, sz, DTHE_AES_ENCRYPT, DTHE_AES_ECB_MODE);
 }
 
 int wc_AesEcbDecrypt(Aes* aes, byte* out, const byte* in, word32 sz)
 {
-    return AesOneShot(aes, out, in, sz, DTHE_AES_DECRYPT, DTHE_AES_ECB_MODE);
+    if ((in == NULL) || (out == NULL) || (aes == NULL))
+        return BAD_FUNC_ARG;
+    if ((sz % WC_AES_BLOCK_SIZE) != 0)
+        return BAD_LENGTH_E;
+    return AesRun(aes, out, in, sz, DTHE_AES_DECRYPT, DTHE_AES_ECB_MODE);
 }
 #endif
 
@@ -356,9 +372,9 @@ int wc_AesCtrEncrypt(Aes* aes, byte* out, const byte* in, word32 sz)
      * unused. Consume those first, byte-for-byte, without touching the
      * hardware or the counter - this block's keystream was already
      * generated (and the counter already advanced past it) by whichever
-     * earlier call produced it. Re-deriving it via another AesOneShot()
-     * call here would use the now-advanced counter and produce the wrong
-     * keystream for this block. */
+     * earlier call produced it. */
+    if (aes->left > WC_AES_BLOCK_SIZE)
+        return BAD_STATE_E;
     keystream = (byte*)aes->tmp + WC_AES_BLOCK_SIZE - aes->left;
     processed = (aes->left < sz) ? aes->left : sz;
     while (processed > 0) {
@@ -370,7 +386,7 @@ int wc_AesCtrEncrypt(Aes* aes, byte* out, const byte* in, word32 sz)
 
     even = sz - (sz % WC_AES_BLOCK_SIZE);
     if (even > 0) {
-        ret = AesOneShot(aes, out, in, even, DTHE_AES_ENCRYPT, DTHE_AES_CTR_MODE);
+        ret = AesRun(aes, out, in, even, DTHE_AES_ENCRYPT, DTHE_AES_CTR_MODE);
         if (ret != 0) return ret;
         out += even;
         in  += even;
@@ -378,13 +394,13 @@ int wc_AesCtrEncrypt(Aes* aes, byte* out, const byte* in, word32 sz)
     }
 
     if (sz > 0) {
-        byte zero[WC_AES_BLOCK_SIZE];
+        word32 zero[WC_AES_BLOCK_SIZE / sizeof(word32)];
         XMEMSET(zero, 0, sizeof(zero));
         /* CTR-encrypt a zero block to pull out the raw keystream for the
          * current counter value; this also advances the counter by the
          * one block consumed here. */
-        ret = AesOneShot(aes, (byte*)aes->tmp, zero, WC_AES_BLOCK_SIZE,
-                         DTHE_AES_ENCRYPT, DTHE_AES_CTR_MODE);
+        ret = AesRun(aes, (byte*)aes->tmp, (const byte*)zero,
+                     WC_AES_BLOCK_SIZE, DTHE_AES_ENCRYPT, DTHE_AES_CTR_MODE);
         if (ret != 0) return ret;
         aes->left = WC_AES_BLOCK_SIZE;
         keystream = (byte*)aes->tmp;
@@ -405,18 +421,102 @@ int wc_AesCtrSetKey(Aes* aes, const byte* key, word32 len, const byte* iv, int d
 #endif
 
 /* ======================================================================== */
-/* CFB                                                                      */
+/* CFB (128-bit feedback)                                                   */
 /* ======================================================================== */
 
+/* State, as in software aes.c: aes->reg is the feedback register, aes->tmp
+ * the keystream block E(reg) of a partially used block and aes->left the
+ * number of unused keystream bytes in aes->tmp. The hardware CFB mode is
+ * used for whole blocks only (it does not hand back its feedback register);
+ * AesRun() sets aes->reg to the last ciphertext block afterwards. A trailing
+ * partial block, and the bytes left over from a previous partial block, are
+ * handled like software (B4). */
 #ifdef WOLFSSL_AES_CFB
 int wc_AesCfbEncrypt(Aes* aes, byte* out, const byte* in, word32 sz)
 {
-    return AesOneShot(aes, out, in, sz, DTHE_AES_ENCRYPT, DTHE_AES_CFB_MODE);
+    word32 n;
+    int ret;
+
+    if ((aes == NULL) || (out == NULL) || (in == NULL))
+        return BAD_FUNC_ARG;
+    if (sz == 0)
+        return 0;
+    if (aes->left > WC_AES_BLOCK_SIZE)
+        return BAD_STATE_E;
+
+    if (aes->left > 0) {
+        n = (aes->left < sz) ? aes->left : sz;
+        xorbufout(out, in, (byte*)aes->tmp + WC_AES_BLOCK_SIZE - aes->left, n);
+        XMEMCPY((byte*)aes->reg + WC_AES_BLOCK_SIZE - aes->left, out, n);
+        aes->left -= n;
+        out += n;
+        in  += n;
+        sz  -= n;
+    }
+
+    n = sz - (sz % WC_AES_BLOCK_SIZE);
+    if (n > 0) {
+        ret = AesRun(aes, out, in, n, DTHE_AES_ENCRYPT, DTHE_AES_CFB_MODE);
+        if (ret != 0) return ret;
+        out += n;
+        in  += n;
+        sz  -= n;
+    }
+
+    if (sz > 0) {
+        /* keystream = E(feedback register) */
+        ret = AesRun(aes, (byte*)aes->tmp, (const byte*)aes->reg,
+                     WC_AES_BLOCK_SIZE, DTHE_AES_ENCRYPT, DTHE_AES_ECB_MODE);
+        if (ret != 0) return ret;
+        xorbufout(out, in, aes->tmp, sz);
+        XMEMCPY(aes->reg, out, sz);
+        aes->left = WC_AES_BLOCK_SIZE - sz;
+    }
+    return 0;
 }
 
 int wc_AesCfbDecrypt(Aes* aes, byte* out, const byte* in, word32 sz)
 {
-    return AesOneShot(aes, out, in, sz, DTHE_AES_DECRYPT, DTHE_AES_CFB_MODE);
+    word32 n;
+    int ret;
+
+    if ((aes == NULL) || (out == NULL) || (in == NULL))
+        return BAD_FUNC_ARG;
+    if (sz == 0)
+        return 0;
+    if (aes->left > WC_AES_BLOCK_SIZE)
+        return BAD_STATE_E;
+
+    if (aes->left > 0) {
+        n = (aes->left < sz) ? aes->left : sz;
+        /* feedback is the ciphertext: copy it before out (maybe == in) is
+         * written */
+        XMEMCPY((byte*)aes->reg + WC_AES_BLOCK_SIZE - aes->left, in, n);
+        xorbufout(out, in, (byte*)aes->tmp + WC_AES_BLOCK_SIZE - aes->left, n);
+        aes->left -= n;
+        out += n;
+        in  += n;
+        sz  -= n;
+    }
+
+    n = sz - (sz % WC_AES_BLOCK_SIZE);
+    if (n > 0) {
+        ret = AesRun(aes, out, in, n, DTHE_AES_DECRYPT, DTHE_AES_CFB_MODE);
+        if (ret != 0) return ret;
+        out += n;
+        in  += n;
+        sz  -= n;
+    }
+
+    if (sz > 0) {
+        ret = AesRun(aes, (byte*)aes->tmp, (const byte*)aes->reg,
+                     WC_AES_BLOCK_SIZE, DTHE_AES_ENCRYPT, DTHE_AES_ECB_MODE);
+        if (ret != 0) return ret;
+        XMEMCPY(aes->reg, in, sz);
+        xorbufout(out, in, aes->tmp, sz);
+        aes->left = WC_AES_BLOCK_SIZE - sz;
+    }
+    return 0;
 }
 #endif
 
@@ -427,14 +527,14 @@ int wc_AesCfbDecrypt(Aes* aes, byte* out, const byte* in, word32 sz)
 #if defined(WOLFSSL_AES_DIRECT)
 int wc_AesEncryptDirect(Aes* aes, byte* out, const byte* in)
 {
-    return AesOneShot(aes, out, in, WC_AES_BLOCK_SIZE,
-                      DTHE_AES_ENCRYPT, DTHE_AES_ECB_MODE);
+    return AesRun(aes, out, in, WC_AES_BLOCK_SIZE,
+                  DTHE_AES_ENCRYPT, DTHE_AES_ECB_MODE);
 }
 
 int wc_AesDecryptDirect(Aes* aes, byte* out, const byte* in)
 {
-    return AesOneShot(aes, out, in, WC_AES_BLOCK_SIZE,
-                      DTHE_AES_DECRYPT, DTHE_AES_ECB_MODE);
+    return AesRun(aes, out, in, WC_AES_BLOCK_SIZE,
+                  DTHE_AES_DECRYPT, DTHE_AES_ECB_MODE);
 }
 
 int wc_AesSetKeyDirect(Aes* aes, const byte* key, word32 len, const byte* iv, int dir)
@@ -498,65 +598,102 @@ int wc_AesXtsDecryptSector(XtsAes* aes, byte* out, const byte* in, word32 sz,
     return wc_AesXtsDecrypt(aes, out, in, sz, i, sizeof(i));
 }
 
-static int XtsProcess(Aes* aesTweak, Aes* aesData, byte* out, const byte* in,
+static int XtsProcess(XtsAes* xts, byte* out, const byte* in,
                       word32 sz, const byte* i, word32 iSz, uint32_t opType)
 {
+    Aes* aesTweak = &xts->tweak;
+    Aes* aesData  = &xts->aes;
     DTHE_AES_Params params;
-    DTHE_Handle h = (DTHE_Handle)wolfSSL_TI_getDtheHandle();
     DTHE_AES_Params tweakParams;
-    byte tweak[WC_AES_BLOCK_SIZE];
-    int ret;
+    DTHE_Handle h = (DTHE_Handle)wolfSSL_TI_getDtheHandle();
+    word32 tweakIn[WC_AES_BLOCK_SIZE / sizeof(word32)];
+    word32 tweak[WC_AES_BLOCK_SIZE / sizeof(word32)];
+    byte* bb = NULL;
+    const byte* inUse = in;
+    byte* outUse = out;
+    int ret = 0;
 
+    if ((xts == NULL) || (out == NULL) || (in == NULL) || (i == NULL))
+        return BAD_FUNC_ARG;
+    if ((sz < WC_AES_BLOCK_SIZE) || (iSz < WC_AES_BLOCK_SIZE) ||
+        (sz > TI_AES_DRV_MAX_BYTES))
+        return BAD_FUNC_ARG;
+    if ((AesKeyLenToDthe((word32)aesTweak->keylen) == 0) ||
+        (AesKeyLenToDthe((word32)aesData->keylen) == 0))
+        return BAD_FUNC_ARG;
     if (h == NULL) return WC_HW_E;
+
+    XMEMCPY(tweakIn, i, WC_AES_BLOCK_SIZE);
+
+    /* Misaligned data: separate aligned in/out bounce copies (XTS cannot be
+     * chunked without driving the tweak chain ourselves, and the driver's
+     * ciphertext-stealing tail is not guaranteed in-place safe). */
+    if (!(TI_AES_IS_ALIGNED4(in) && TI_AES_IS_ALIGNED4(out))) {
+        word32 off = (sz + 3U) & ~3U;
+        bb = (byte*)XMALLOC(2U * off, xts->heap, DYNAMIC_TYPE_TMP_BUFFER);
+        if (bb == NULL)
+            return MEMORY_E;
+        XMEMCPY(bb, in, sz);
+        inUse  = bb;
+        outUse = bb + off;
+    }
 
     XMEMSET(&tweakParams, 0, sizeof(tweakParams));
     tweakParams.algoType     = DTHE_AES_ECB_MODE;
     tweakParams.opType       = DTHE_AES_ENCRYPT;
     tweakParams.ptrKey       = (uint32_t*)aesTweak->key;
-    tweakParams.keyLen       = AesKeyLenToDthe(aesTweak->keylen);
-    tweakParams.ptrPlainTextData  = (uint32_t*)(uintptr_t)SOC_virtToPhy((void*)i);
+    tweakParams.keyLen       = AesKeyLenToDthe((word32)aesTweak->keylen);
+    tweakParams.ptrPlainTextData  = (uint32_t*)(uintptr_t)SOC_virtToPhy((void*)tweakIn);
     tweakParams.ptrEncryptedData  = (uint32_t*)(uintptr_t)SOC_virtToPhy((void*)tweak);
     tweakParams.dataLenBytes = WC_AES_BLOCK_SIZE;
     tweakParams.streamState  = DTHE_AES_ONE_SHOT_SUPPORT;
-
-    wolfSSL_TI_lockCCM();
-    ret = DTHE_AES_execute(h, &tweakParams);
-    wolfSSL_TI_unlockCCM();
-    if (ret != DTHE_AES_RETURN_SUCCESS) return WC_HW_E;
 
     XMEMSET(&params, 0, sizeof(params));
     params.algoType     = DTHE_AES_XTS_MODE;
     params.opType       = opType;
     params.ptrKey       = (uint32_t*)aesData->key;
-    params.keyLen       = AesKeyLenToDthe(aesData->keylen);
+    params.keyLen       = AesKeyLenToDthe((word32)aesData->keylen);
     params.ptrIV        = (uint32_t*)tweak;
-    params.ptrPlainTextData  = (uint32_t*)(uintptr_t)SOC_virtToPhy((void*)((opType == DTHE_AES_ENCRYPT) ? (byte*)in : out));
-    params.ptrEncryptedData  = (uint32_t*)(uintptr_t)SOC_virtToPhy((void*)((opType == DTHE_AES_ENCRYPT) ? out : (byte*)in));
+    params.ptrPlainTextData  = (uint32_t*)(uintptr_t)SOC_virtToPhy((void*)((opType == DTHE_AES_ENCRYPT) ? (byte*)inUse : outUse));
+    params.ptrEncryptedData  = (uint32_t*)(uintptr_t)SOC_virtToPhy((void*)((opType == DTHE_AES_ENCRYPT) ? outUse : (byte*)inUse));
     params.dataLenBytes = sz;
     params.streamState  = DTHE_AES_ONE_SHOT_SUPPORT;
     params.modeSelect   = DTHE_AES_XTS_MODE_1;
     params.counterWidth = DTHE_AES_CTR_WIDTH_128;
 
     wolfSSL_TI_lockCCM();
-    ret = DTHE_AES_execute(h, &params);
+    if (DTHE_AES_execute(h, &tweakParams) != DTHE_AES_RETURN_SUCCESS) {
+        AesResetLocked(h);
+        ret = WC_HW_E;
+    }
+    else if (DTHE_AES_execute(h, &params) != DTHE_AES_RETURN_SUCCESS) {
+        AesResetLocked(h);
+        ret = WC_HW_E;
+    }
     wolfSSL_TI_unlockCCM();
-    return (ret == DTHE_AES_RETURN_SUCCESS) ? 0 : WC_HW_E;
+
+    if (bb != NULL) {
+        word32 off = (sz + 3U) & ~3U;
+        if (ret == 0)
+            XMEMCPY(out, bb + off, sz);
+        ForceZero(bb, 2U * off);
+        XFREE(bb, xts->heap, DYNAMIC_TYPE_TMP_BUFFER);
+    }
+    return ret;
 }
 
 int wc_AesXtsEncrypt(XtsAes* aes, byte* out, const byte* in, word32 sz,
                      const byte* i, word32 iSz)
 {
-    if (sz < WC_AES_BLOCK_SIZE) return BAD_FUNC_ARG;
-    return XtsProcess(&aes->tweak, &aes->aes, out, in, sz, i, iSz,
-                      DTHE_AES_ENCRYPT);
+    if (aes == NULL) return BAD_FUNC_ARG;
+    return XtsProcess(aes, out, in, sz, i, iSz, DTHE_AES_ENCRYPT);
 }
 
 int wc_AesXtsDecrypt(XtsAes* aes, byte* out, const byte* in, word32 sz,
                      const byte* i, word32 iSz)
 {
-    if (sz < WC_AES_BLOCK_SIZE) return BAD_FUNC_ARG;
-    return XtsProcess(&aes->tweak, &aes->aes, out, in, sz, i, iSz,
-                      DTHE_AES_DECRYPT);
+    if (aes == NULL) return BAD_FUNC_ARG;
+    return XtsProcess(aes, out, in, sz, i, iSz, DTHE_AES_DECRYPT);
 }
 
 int wc_AesXtsFree(XtsAes* aes)
@@ -571,6 +708,14 @@ int wc_AesXtsFree(XtsAes* aes)
 /* Init / Free                                                              */
 /* ======================================================================== */
 
+/* wc_AesInit()/wc_AesFree() deliberately still soft-reset the AES core
+ * (DTHE_AES_open). The driver's plain ECB/CBC/CTR/CFB setup does not clear the
+ * GCM/CCM mode bits or SAVE_CONTEXT left behind by an earlier AEAD/CMAC
+ * operation; those paths reset the core themselves after every call, and the
+ * reset here is a second safety net plus it wipes key material from the
+ * hardware key registers. Do not turn these into no-ops without auditing
+ * dthe_aes.c DTHE_AES_controlMode(). All operations are atomic under the TI
+ * lock, so the reset cannot interrupt an operation in progress. */
 int wc_AesInit(Aes* aes, void* heap, int devId)
 {
     DTHE_Handle h;
@@ -579,8 +724,16 @@ int wc_AesInit(Aes* aes, void* heap, int devId)
     if (!wolfSSL_TI_CCMInit())
         return WC_HW_E;
 
+    /* same as software wc_AesInit(): start from a zeroed object so
+     * left/nonceSz/invokeCtr are never read uninitialised */
+    XMEMSET(aes, 0, sizeof(*aes));
     aes->heap = heap;
+#ifdef WOLF_CRYPTO_CB
+    aes->devId = devId;
+    aes->devCtx = NULL;
+#else
     (void)devId;
+#endif
 
     h = (DTHE_Handle)wolfSSL_TI_getDtheHandle();
     if (h == NULL) return WC_HW_E;
@@ -599,12 +752,13 @@ void wc_AesFree(Aes* aes)
 {
     DTHE_Handle h = (DTHE_Handle)wolfSSL_TI_getDtheHandle();
 
-    (void)aes;
     if (h != NULL) {
         wolfSSL_TI_lockCCM();
-        DTHE_AES_close(h);
+        (void)DTHE_AES_close(h);
         wolfSSL_TI_unlockCCM();
     }
+    if (aes != NULL)
+        ForceZero(aes, sizeof(*aes));
 }
 
 #endif /* !NO_AES && WOLFSSL_TI_CRYPT */

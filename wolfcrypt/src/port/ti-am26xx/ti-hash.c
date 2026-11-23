@@ -35,6 +35,7 @@
 #endif
 
 #include <limits.h>
+#include <stddef.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -54,46 +55,120 @@
 #include <drivers/soc.h>
 
 /* ======================================================================== */
-/* Internal buffer-management struct
- * Cast from wolfSSL hash structs (wolfssl_TI_Hash, wc_Sha512) and Hmac.     */
+/* Design: buffer, then stream full blocks with a saved context             */
+/*                                                                          */
+/* The DTHE driver keeps ONE global hash context (gDTHESHAInProgress) and   */
+/* has no API to save or restore the intermediate digest. Each hash object  */
+/* therefore keeps its own context:                                         */
+/*   - Update buffers input (up to WOLFSSL_TI_HASH_MAX_BUF bytes, default   */
+/*     4096). When the buffer is full and more data arrives, the whole      */
+/*     blocks in it (all but the last 1..blockSz bytes) are hashed by DTHE  */
+/*     as a non-final chunk, and the intermediate digest and digest count   */
+/*     the engine reports are saved in the object;                          */
+/*   - before the next chunk of that object, the saved digest and count are */
+/*     written back to the engine (IDIGEST/DIGEST_COUNT, or the HASH512_*   */
+/*     registers for the 512 engine) and the chunk continues from there;    */
+/*   - after every chunk gDTHESHAInProgress is cleared, so one-shot hashes, */
+/*     HMAC and other objects always start from a clean engine.             */
+/* Consequences:                                                            */
+/*   - any number of hash objects can be live and interleaved;              */
+/*   - wc_ShaXXXGetHash() and wc_ShaXXXCopy() work at any point;            */
+/*   - the message length is limited only by the 32-bit digest count;       */
+/*   - each object holds at most WOLFSSL_TI_HASH_MAX_BUF bytes of heap.     */
+/*   - the one-shot helpers wc_Md5Hash(), wc_ShaHash(), wc_Sha224Hash(),    */
+/*     wc_Sha256Hash() and the *_ex variants do NOT buffer and are only     */
+/*     limited by the DTHE per-call limit.                                  */
 /* ======================================================================== */
 
-/* For MD5, SHA-1, SHA-224, SHA-256: cast wolfssl_TI_Hash */
-/* For SHA-384, SHA-512: cast wc_Sha512 (the wolfSSL header typedefs it) */
-/* For HMAC: stored in a separate allocation pointed to by Hmac::heap */
+#ifndef WOLFSSL_TI_HASH_MAX_BUF
+    #define WOLFSSL_TI_HASH_MAX_BUF 4096
+#endif
 
+/* DTHE_SHA_compute() rejects larger inputs (dthe_sha.c, dataLenBytes check). */
+#define TI_SHA256_MAX_LEN   4194303U
+#define TI_SHA512_MAX_LEN   8388607U   /* MD5, SHA-1, SHA-224, SHA-384, 512 */
+
+/* For MD5, SHA-1, SHA-224, SHA-256: cast of wolfssl_TI_Hash (its first six
+ * members have the same layout as TiHashBuf).
+ * For SHA-384, SHA-512: a TiHashBuf is overlaid on wc_Sha512::buffer (128
+ * bytes, unused by this port), so ::heap keeps the caller's heap hint. */
 typedef struct {
     byte   *msg;
     word32 used;
     word32 len;
+    word32 streamed;                         /* state[]/count are valid */
+    word32 count;                            /* DTHE digest count */
+    byte   state[DTHE_SHA_MAX_DIGEST_SIZE_BYTES];  /* intermediate digest */
 } TiHashBuf;
 
-static int hashInitBuf(TiHashBuf *b)
+typedef char ti_hashbuf_layout_check[
+    ((offsetof(wolfssl_TI_Hash, msg)      == offsetof(TiHashBuf, msg))      &&
+     (offsetof(wolfssl_TI_Hash, used)     == offsetof(TiHashBuf, used))     &&
+     (offsetof(wolfssl_TI_Hash, len)      == offsetof(TiHashBuf, len))      &&
+     (offsetof(wolfssl_TI_Hash, streamed) == offsetof(TiHashBuf, streamed)) &&
+     (offsetof(wolfssl_TI_Hash, count)    == offsetof(TiHashBuf, count))    &&
+     (offsetof(wolfssl_TI_Hash, hash)     == offsetof(TiHashBuf, state))    &&
+     (sizeof(((wolfssl_TI_Hash*)0)->hash) >= sizeof(((TiHashBuf*)0)->state)))
+    ? 1 : -1];
+
+#if defined(WOLFSSL_SHA384) || defined(WOLFSSL_SHA512)
+typedef char ti_hashbuf_fits_sha512_buffer[
+    (sizeof(TiHashBuf) <= sizeof(((struct wc_Sha512*)0)->buffer)) ? 1 : -1];
+#define TI_SHA512_BUF(s)   ((TiHashBuf*)(void*)(s)->buffer)
+#endif
+
+/* DTHE driver globals (dthe_sha.c): the "stream in progress" flag and the
+ * digest count read back after every DTHE_SHA_compute(). */
+extern Bool     gDTHESHAInProgress;
+extern uint32_t gDTHESHAdigestCount;
+
+static int shaCompute(TiHashBuf* ctx, const byte* data, word32 dataSz,
+                      Bool isLastBlock, byte* digest, word32 digestSz,
+                      uint32_t algoType);
+
+/* Granularity of a non-final DTHE_SHA_compute() chunk: the driver requires
+ * 64-byte multiples for SHA-256 and 128-byte multiples for everything on the
+ * 512 engine, MD5/SHA-1/SHA-224 included (DTHE_SHA_validateBlockAlignment). */
+static word32 shaChunkSize(uint32_t algoType)
 {
-    b->msg  = NULL;
-    b->used = 0;
-    b->len  = 0;
-    return 0;
+    return (algoType == DTHE_SHA_ALGO_SHA256) ? 64U : 128U;
+}
+
+static void hashInitBuf(TiHashBuf *b)
+{
+    b->msg      = NULL;
+    b->used     = 0;
+    b->len      = 0;
+    b->streamed = 0;
+    b->count    = 0;
 }
 
 static int hashUpdateBuf(TiHashBuf *b, const byte* data, word32 dataSz)
 {
-    void *p;
-    word32 newSz;
+    byte  *p;
+    word32 newSz, cap;
 
     if (b == NULL) return BAD_FUNC_ARG;
     if (dataSz == 0) return 0;
     if (data == NULL || !WC_SAFE_SUM_WORD32(b->used, dataSz, newSz))
         return BAD_FUNC_ARG;
+    if (newSz > (word32)WOLFSSL_TI_HASH_MAX_BUF)
+        return BUFFER_E;
 
     if (b->len < newSz) {
+        /* grow geometrically (never beyond the cap) to limit realloc churn */
+        cap = (b->len > (word32)WOLFSSL_TI_HASH_MAX_BUF / 2U) ?
+              (word32)WOLFSSL_TI_HASH_MAX_BUF : b->len * 2U;
+        if (cap < newSz) cap = newSz;
+        if (cap < 64U && newSz <= 64U) cap = 64U;
+
         if (b->msg == NULL)
-            p = XMALLOC(newSz, NULL, DYNAMIC_TYPE_TMP_BUFFER);
+            p = (byte*)XMALLOC(cap, NULL, DYNAMIC_TYPE_TMP_BUFFER);
         else
-            p = XREALLOC(b->msg, newSz, NULL, DYNAMIC_TYPE_TMP_BUFFER);
+            p = (byte*)XREALLOC(b->msg, cap, NULL, DYNAMIC_TYPE_TMP_BUFFER);
         if (p == NULL) return MEMORY_E;
-        b->msg = (byte*)p;
-        b->len = newSz;
+        b->msg = p;
+        b->len = cap;
     }
     XMEMCPY(b->msg + b->used, data, dataSz);
     b->used += dataSz;
@@ -102,26 +177,118 @@ static int hashUpdateBuf(TiHashBuf *b, const byte* data, word32 dataSz)
 
 static void hashFreeBuf(TiHashBuf *b)
 {
-    if (b && b->msg) {
+    if (b == NULL) return;
+    if (b->msg != NULL) {
+        wc_ForceZero(b->msg, b->len);
         XFREE(b->msg, NULL, DYNAMIC_TYPE_TMP_BUFFER);
-        b->msg  = NULL;
-        b->used = 0;
-        b->len  = 0;
     }
+    if (b->streamed) wc_ForceZero(b->state, sizeof(b->state));
+    b->msg      = NULL;
+    b->used     = 0;
+    b->len      = 0;
+    b->streamed = 0;
+    b->count    = 0;
+}
+
+/* Hash the whole chunks of a full buffer on DTHE, keeping the last 1..chunk
+ * bytes buffered so Final always has data for the closing chunk. */
+static int hashFlushBuf(TiHashBuf *b, uint32_t algoType)
+{
+    word32 chunkSz = shaChunkSize(algoType);
+    word32 n = ((b->used - 1U) / chunkSz) * chunkSz;
+    int ret;
+
+    if (n == 0) return 0;
+    ret = shaCompute(b, b->msg, n, FALSE, NULL, 0, algoType);
+    if (ret != 0) return ret;
+    XMEMMOVE(b->msg, b->msg + n, b->used - n);
+    b->used -= n;
+    return 0;
+}
+
+/* Update: buffer, streaming full buffers to DTHE as more data arrives. */
+static int hashUpdate(TiHashBuf *b, const byte* data, word32 dataSz,
+                      uint32_t algoType)
+{
+    word32 room, n;
+    int ret;
+
+    if (b == NULL || (data == NULL && dataSz != 0)) return BAD_FUNC_ARG;
+    while (dataSz > 0) {
+        if (b->used == (word32)WOLFSSL_TI_HASH_MAX_BUF) {
+            ret = hashFlushBuf(b, algoType);
+            if (ret != 0) return ret;
+        }
+        room = (word32)WOLFSSL_TI_HASH_MAX_BUF - b->used;
+        n = (dataSz < room) ? dataSz : room;
+        ret = hashUpdateBuf(b, data, n);
+        if (ret != 0) return ret;
+        data   += n;
+        dataSz -= n;
+    }
+    return 0;
 }
 
 /* ======================================================================== */
-/* One-shot SHA compute (used by all hash algorithm Final/GetHash paths)    */
+/* One-shot SHA compute (used by all Final/GetHash/Hash paths)              */
 /* ======================================================================== */
 
-static int shaOneShot(const byte* data, word32 dataSz,
-                      byte* digest, word32 digestSz,
+/* Load an object's saved intermediate digest and count into the engine. */
+static void shaLoadContext(DTHE_Handle h, const TiHashBuf* ctx,
+                           uint32_t algoType)
+{
+    CSL_EIP57T_SHARegs* regs = (CSL_EIP57T_SHARegs*)(uintptr_t)
+        ((DTHE_Config*)h)->attrs->shaBaseAddr;
+    uint32_t d[DTHE_SHA_MAX_DIGEST_SIZE_BYTES / 4U];
+    word32 i;
+
+    XMEMCPY(d, ctx->state, sizeof(d));
+    if (algoType == DTHE_SHA_ALGO_SHA256) {
+        for (i = 0; i < 8U; i++) regs->IDIGEST[i] = d[i];
+        regs->DIGEST_COUNT = ctx->count;
+    }
+    else {
+        for (i = 0; i < 16U; i++) regs->HASH512_IDIGEST[i] = d[i];
+        regs->HASH512_DIGEST_COUNT = ctx->count;
+    }
+    wc_ForceZero(d, sizeof(d));
+}
+
+/* Run one DTHE_SHA_compute().
+ *   ctx == NULL: one-shot hash of data (isLastBlock must be TRUE).
+ *   ctx != NULL: continue ctx's stream (from its saved context if it has
+ *                one). A non-final chunk saves the new context in ctx; a
+ *                final chunk leaves ctx untouched (GetHash semantics). */
+static int shaCompute(TiHashBuf* ctx, const byte* data, word32 dataSz,
+                      Bool isLastBlock, byte* digest, word32 digestSz,
                       uint32_t algoType)
 {
     DTHE_SHA_Params p;
-    DTHE_Handle h = (DTHE_Handle)wolfSSL_TI_getDtheHandle();
+    DTHE_Handle h;
+    byte*    tmp   = NULL;
+    uint32_t dummy = 0;
+    uint32_t rc;
 
+    if ((isLastBlock && digest == NULL) || (data == NULL && dataSz != 0))
+        return BAD_FUNC_ARG;
+    if (dataSz > ((algoType == DTHE_SHA_ALGO_SHA256) ? TI_SHA256_MAX_LEN
+                                                     : TI_SHA512_MAX_LEN))
+        return BUFFER_E;
+    if (!wolfSSL_TI_CCMInit()) return WC_HW_E;
+
+    h = (DTHE_Handle)wolfSSL_TI_getDtheHandle();
     if (h == NULL) return WC_HW_E;
+
+    /* The driver (and EDMA) read the input as 32-bit words: bounce
+     * unaligned caller buffers. Buffered data is heap data (aligned). */
+    if (dataSz > 0 && (((uintptr_t)data & 3U) != 0U)) {
+        tmp = (byte*)XMALLOC(dataSz, NULL, DYNAMIC_TYPE_TMP_BUFFER);
+        if (tmp == NULL) return MEMORY_E;
+        XMEMCPY(tmp, data, dataSz);
+        data = tmp;
+    }
+    if (dataSz == 0)
+        data = (const byte*)&dummy;   /* never read: length is 0 */
 
     XMEMSET(&p, 0, sizeof(p));
     p.algoType      = algoType;
@@ -129,113 +296,99 @@ static int shaOneShot(const byte* data, word32 dataSz,
     p.dataLenBytes  = dataSz;
 
     wolfSSL_TI_lockCCM();
-    if (DTHE_SHA_compute(h, &p, TRUE) != DTHE_SHA_RETURN_SUCCESS) {
-        wolfSSL_TI_unlockCCM();
-        return WC_HW_E;
+    if (ctx != NULL && ctx->streamed) {
+        shaLoadContext(h, ctx, algoType);
+        gDTHESHAInProgress = TRUE;    /* continue: no algorithm constants */
     }
+    else {
+        gDTHESHAInProgress = FALSE;   /* start a fresh hash */
+    }
+    rc = DTHE_SHA_compute(h, &p, isLastBlock);
+    if (rc == DTHE_SHA_RETURN_SUCCESS && !isLastBlock) {
+        XMEMCPY(ctx->state, p.digest, sizeof(ctx->state));
+        ctx->count    = gDTHESHAdigestCount;
+        ctx->streamed = 1;
+    }
+    /* B16: never leave the driver-global flag set; the next user (another
+     * object, a one-shot, HMAC) must not continue this stream. */
+    if (rc != DTHE_SHA_RETURN_SUCCESS)
+        (void)DTHE_SHA_open(h);
+    gDTHESHAInProgress = FALSE;
     wolfSSL_TI_unlockCCM();
 
-    XMEMCPY(digest, p.digest, digestSz);
+    if (tmp != NULL) {
+        wc_ForceZero(tmp, dataSz);
+        XFREE(tmp, NULL, DYNAMIC_TYPE_TMP_BUFFER);
+    }
+    if (rc != DTHE_SHA_RETURN_SUCCESS) return WC_HW_E;
+
+    if (isLastBlock)
+        XMEMCPY(digest, p.digest, digestSz);
+    wc_ForceZero(p.digest, sizeof(p.digest));
     return 0;
 }
 
-/* ======================================================================== */
-/* Incremental hardware streaming (SHA-256/SHA-512 only)                    */
-/*                                                                          */
-/* Feeds complete blocks to the DTHE SHA hardware as they accumulate,      */
-/* buffering only the unaligned remainder in software. Mirrors TI's own    */
-/* SEC_BOOT_validateStreamingImage() leftover-buffer pattern (sec_boot.c),  */
-/* but keeps the leftover buffer/flag per-object instead of in globals.    */
-/* ======================================================================== */
-
-static int shaStreamUpdate(byte* leftover, word32* leftoverLen,
-                           word32 blockSize, uint32_t algoType,
-                           void** started, const byte* data, word32 len)
+static int shaOneShot(const byte* data, word32 dataSz,
+                      byte* digest, word32 digestSz,
+                      uint32_t algoType)
 {
-    DTHE_SHA_Params p;
-    DTHE_Handle h;
-    word32 fill, n, chunk;
-
-    if (len == 0) return 0;
-    if (data == NULL) return BAD_FUNC_ARG;
-
-    h = (DTHE_Handle)wolfSSL_TI_getDtheHandle();
-    if (h == NULL) return WC_HW_E;
-
-    XMEMSET(&p, 0, sizeof(p));
-    p.algoType = algoType;
-
-    if (*leftoverLen > 0 && len > (blockSize - *leftoverLen)) {
-        fill = blockSize - *leftoverLen;
-        XMEMCPY(leftover + *leftoverLen, data, fill);
-        p.ptrDataBuffer = (uint32_t*)(uintptr_t)SOC_virtToPhy((void*)leftover);
-        p.dataLenBytes  = blockSize;
-        wolfSSL_TI_lockCCM();
-        if (DTHE_SHA_compute(h, &p, FALSE) != DTHE_SHA_RETURN_SUCCESS) {
-            wolfSSL_TI_unlockCCM();
-            return WC_HW_E;
-        }
-        wolfSSL_TI_unlockCCM();
-        *started = leftover;
-        data += fill;
-        len  -= fill;
-        *leftoverLen = 0;
-    }
-
-    n = (len + blockSize - 1) / blockSize;
-    if (n > 1) {
-        chunk = (n - 1) * blockSize;
-        p.ptrDataBuffer = (uint32_t*)(uintptr_t)SOC_virtToPhy((void*)data);
-        p.dataLenBytes  = chunk;
-        wolfSSL_TI_lockCCM();
-        if (DTHE_SHA_compute(h, &p, FALSE) != DTHE_SHA_RETURN_SUCCESS) {
-            wolfSSL_TI_unlockCCM();
-            return WC_HW_E;
-        }
-        wolfSSL_TI_unlockCCM();
-        *started = leftover;
-        data += chunk;
-        len  -= chunk;
-    }
-
-    if (len > 0) {
-        XMEMCPY(leftover + *leftoverLen, data, len);
-        *leftoverLen += len;
-    }
-
-    return 0;
+    if (digest == NULL) return BAD_FUNC_ARG;
+    return shaCompute(NULL, data, dataSz, TRUE, digest, digestSz, algoType);
 }
 
-static int shaStreamFinal(byte* leftover, word32 leftoverLen,
-                          uint32_t algoType, byte* hash, word32 digestSz)
+/* ======================================================================== */
+/* Shared buffered-hash helpers                                             */
+/* ======================================================================== */
+
+static int tiHashFinal(TiHashBuf* b, byte* hash, word32 digestSz,
+                       uint32_t algoType)
 {
-    DTHE_SHA_Params p;
-    DTHE_Handle h = (DTHE_Handle)wolfSSL_TI_getDtheHandle();
     int ret;
+    if (b == NULL || hash == NULL) return BAD_FUNC_ARG;
+    ret = shaCompute(b, b->msg, b->used, TRUE, hash, digestSz, algoType);
+    hashFreeBuf(b);        /* object is back in its freshly-initialised state */
+    return ret;
+}
 
-    if (h == NULL) return WC_HW_E;
+static int tiHashGetHash(TiHashBuf* b, byte* hash, word32 digestSz,
+                         uint32_t algoType)
+{
+    if (b == NULL || hash == NULL) return BAD_FUNC_ARG;
+    return shaCompute(b, b->msg, b->used, TRUE, hash, digestSz, algoType);
+}
 
-    XMEMSET(&p, 0, sizeof(p));
-    p.algoType      = algoType;
-    p.ptrDataBuffer = (uint32_t*)(uintptr_t)SOC_virtToPhy((void*)leftover);
-    p.dataLenBytes  = leftoverLen;
 
-    wolfSSL_TI_lockCCM();
-    ret = DTHE_SHA_compute(h, &p, TRUE);
-    wolfSSL_TI_unlockCCM();
 
-    if (ret != DTHE_SHA_RETURN_SUCCESS) return WC_HW_E;
-
-    XMEMCPY(hash, p.digest, digestSz);
+static int tiHashCopyBuf(const TiHashBuf* s, TiHashBuf* d)
+{
+    hashInitBuf(d);
+    d->streamed = s->streamed;
+    d->count    = s->count;
+    XMEMCPY(d->state, s->state, sizeof(d->state));
+    if (s->used > 0) return hashUpdateBuf(d, s->msg, s->used);
     return 0;
 }
 
-static void shaStreamAbort(byte* leftover, word32 leftoverLen,
-                          uint32_t algoType)
+static int tiHashInit(wolfssl_TI_Hash* h, int devId)
 {
-    byte scratch[DTHE_SHA_MAX_DIGEST_SIZE_BYTES];
-    (void)shaStreamFinal(leftover, leftoverLen, algoType, scratch,
-                        sizeof(scratch));
+    if (h == NULL) return BAD_FUNC_ARG;
+    if (!wolfSSL_TI_CCMInit()) return WC_HW_E;
+    hashInitBuf((TiHashBuf*)h);
+#ifdef WOLF_CRYPTO_CB
+    h->devId = devId;
+#else
+    (void)devId;
+#endif
+    return 0;
+}
+
+static int tiHashCopy(wolfssl_TI_Hash* src, wolfssl_TI_Hash* dst)
+{
+    if (src == NULL || dst == NULL) return BAD_FUNC_ARG;
+#ifdef WOLF_CRYPTO_CB
+    dst->devId = src->devId;
+#endif
+    return tiHashCopyBuf((TiHashBuf*)src, (TiHashBuf*)dst);
 }
 
 /* ======================================================================== */
@@ -246,43 +399,32 @@ static void shaStreamAbort(byte* leftover, word32 leftoverLen,
 
 int wc_InitMd5_ex(Md5* md5, void* heap, int devId)
 {
-    if (md5 == NULL) return BAD_FUNC_ARG;
-    if (!wolfSSL_TI_CCMInit()) return WC_HW_E;
-    (void)heap; (void)devId;
-    return hashInitBuf((TiHashBuf*)md5);
+    (void)heap;
+    return tiHashInit((wolfssl_TI_Hash*)md5, devId);
 }
 
 int wc_InitMd5(Md5* md5) { return wc_InitMd5_ex(md5, NULL, INVALID_DEVID); }
 
 int wc_Md5Update(Md5* md5, const byte* data, word32 len)
 {
-    return hashUpdateBuf((TiHashBuf*)md5, data, len);
+    return hashUpdate((TiHashBuf*)md5, data, len, DTHE_SHA_ALGO_MD5);
 }
 
 int wc_Md5Final(Md5* md5, byte* hash)
 {
-    TiHashBuf *b = (TiHashBuf*)md5;
-    int ret = shaOneShot(b->msg, b->used, hash, MD5_DIGEST_SIZE,
-                         DTHE_SHA_ALGO_MD5);
-    hashFreeBuf(b);
-    return ret;
+    return tiHashFinal((TiHashBuf*)md5, hash, MD5_DIGEST_SIZE,
+                       DTHE_SHA_ALGO_MD5);
 }
 
 int wc_Md5GetHash(Md5* md5, byte* hash)
 {
-    TiHashBuf *b = (TiHashBuf*)md5;
-    return shaOneShot(b->msg, b->used, hash, MD5_DIGEST_SIZE,
-                      DTHE_SHA_ALGO_MD5);
+    return tiHashGetHash((TiHashBuf*)md5, hash, MD5_DIGEST_SIZE,
+                         DTHE_SHA_ALGO_MD5);
 }
 
 int wc_Md5Copy(Md5* src, Md5* dst)
 {
-    TiHashBuf *s = (TiHashBuf*)src;
-    TiHashBuf *d = (TiHashBuf*)dst;
-    if (src == NULL || dst == NULL) return BAD_FUNC_ARG;
-    hashInitBuf(d);
-    if (s->used > 0) return hashUpdateBuf(d, s->msg, s->used);
-    return 0;
+    return tiHashCopy((wolfssl_TI_Hash*)src, (wolfssl_TI_Hash*)dst);
 }
 
 int wc_Md5Hash(const byte* data, word32 len, byte* hash)
@@ -302,43 +444,32 @@ void wc_Md5Free(Md5* md5) { hashFreeBuf((TiHashBuf*)md5); }
 
 int wc_InitSha_ex(Sha* sha, void* heap, int devId)
 {
-    if (sha == NULL) return BAD_FUNC_ARG;
-    if (!wolfSSL_TI_CCMInit()) return WC_HW_E;
-    (void)heap; (void)devId;
-    return hashInitBuf((TiHashBuf*)sha);
+    (void)heap;
+    return tiHashInit((wolfssl_TI_Hash*)sha, devId);
 }
 
 int wc_InitSha(Sha* sha) { return wc_InitSha_ex(sha, NULL, INVALID_DEVID); }
 
 int wc_ShaUpdate(Sha* sha, const byte* data, word32 len)
 {
-    return hashUpdateBuf((TiHashBuf*)sha, data, len);
+    return hashUpdate((TiHashBuf*)sha, data, len, DTHE_SHA_ALGO_SHA1);
 }
 
 int wc_ShaFinal(Sha* sha, byte* hash)
 {
-    TiHashBuf *b = (TiHashBuf*)sha;
-    int ret = shaOneShot(b->msg, b->used, hash, SHA_DIGEST_SIZE,
-                         DTHE_SHA_ALGO_SHA1);
-    hashFreeBuf(b);
-    return ret;
+    return tiHashFinal((TiHashBuf*)sha, hash, SHA_DIGEST_SIZE,
+                       DTHE_SHA_ALGO_SHA1);
 }
 
 int wc_ShaGetHash(Sha* sha, byte* hash)
 {
-    TiHashBuf *b = (TiHashBuf*)sha;
-    return shaOneShot(b->msg, b->used, hash, SHA_DIGEST_SIZE,
-                      DTHE_SHA_ALGO_SHA1);
+    return tiHashGetHash((TiHashBuf*)sha, hash, SHA_DIGEST_SIZE,
+                         DTHE_SHA_ALGO_SHA1);
 }
 
 int wc_ShaCopy(Sha* src, Sha* dst)
 {
-    TiHashBuf *s = (TiHashBuf*)src;
-    TiHashBuf *d = (TiHashBuf*)dst;
-    if (src == NULL || dst == NULL) return BAD_FUNC_ARG;
-    hashInitBuf(d);
-    if (s->used > 0) return hashUpdateBuf(d, s->msg, s->used);
-    return 0;
+    return tiHashCopy((wolfssl_TI_Hash*)src, (wolfssl_TI_Hash*)dst);
 }
 
 int wc_ShaHash(const byte* data, word32 len, byte* hash)
@@ -358,48 +489,42 @@ void wc_ShaFree(Sha* sha) { hashFreeBuf((TiHashBuf*)sha); }
 
 int wc_InitSha224_ex(Sha224* sha224, void* heap, int devId)
 {
-    if (sha224 == NULL) return BAD_FUNC_ARG;
-    if (!wolfSSL_TI_CCMInit()) return WC_HW_E;
-    (void)heap; (void)devId;
-    return hashInitBuf((TiHashBuf*)sha224);
+    (void)heap;
+    return tiHashInit((wolfssl_TI_Hash*)sha224, devId);
 }
 
-int wc_InitSha224(Sha224* sha224) { return wc_InitSha224_ex(sha224, NULL, INVALID_DEVID); }
+int wc_InitSha224(Sha224* sha224)
+{
+    return wc_InitSha224_ex(sha224, NULL, INVALID_DEVID);
+}
 
 int wc_Sha224Update(Sha224* sha224, const byte* data, word32 len)
 {
-    return hashUpdateBuf((TiHashBuf*)sha224, data, len);
+    return hashUpdate((TiHashBuf*)sha224, data, len,
+                      DTHE_SHA_ALGO_SHA224);
 }
 
 int wc_Sha224Final(Sha224* sha224, byte* hash)
 {
-    TiHashBuf *b = (TiHashBuf*)sha224;
-    int ret = shaOneShot(b->msg, b->used, hash, SHA224_DIGEST_SIZE,
-                         DTHE_SHA_ALGO_SHA224);
-    hashFreeBuf(b);
-    return ret;
+    return tiHashFinal((TiHashBuf*)sha224, hash, SHA224_DIGEST_SIZE,
+                       DTHE_SHA_ALGO_SHA224);
 }
 
 int wc_Sha224GetHash(Sha224* sha224, byte* hash)
 {
-    TiHashBuf *b = (TiHashBuf*)sha224;
-    return shaOneShot(b->msg, b->used, hash, SHA224_DIGEST_SIZE,
-                      DTHE_SHA_ALGO_SHA224);
+    return tiHashGetHash((TiHashBuf*)sha224, hash, SHA224_DIGEST_SIZE,
+                         DTHE_SHA_ALGO_SHA224);
 }
 
 int wc_Sha224Copy(Sha224* src, Sha224* dst)
 {
-    TiHashBuf *s = (TiHashBuf*)src;
-    TiHashBuf *d = (TiHashBuf*)dst;
-    if (src == NULL || dst == NULL) return BAD_FUNC_ARG;
-    hashInitBuf(d);
-    if (s->used > 0) return hashUpdateBuf(d, s->msg, s->used);
-    return 0;
+    return tiHashCopy((wolfssl_TI_Hash*)src, (wolfssl_TI_Hash*)dst);
 }
 
 int wc_Sha224Hash(const byte* data, word32 len, byte* hash)
 {
-    return shaOneShot(data, len, hash, SHA224_DIGEST_SIZE, DTHE_SHA_ALGO_SHA224);
+    return shaOneShot(data, len, hash, SHA224_DIGEST_SIZE,
+                      DTHE_SHA_ALGO_SHA224);
 }
 
 void wc_Sha224Free(Sha224* sha224) { hashFreeBuf((TiHashBuf*)sha224); }
@@ -414,64 +539,36 @@ void wc_Sha224Free(Sha224* sha224) { hashFreeBuf((TiHashBuf*)sha224); }
 
 int wc_InitSha256_ex(Sha256* sha256, void* heap, int devId)
 {
-    if (sha256 == NULL) return BAD_FUNC_ARG;
-    if (!wolfSSL_TI_CCMInit()) return WC_HW_E;
-    (void)heap; (void)devId;
-    return hashInitBuf((TiHashBuf*)sha256);
+    (void)heap;
+    return tiHashInit((wolfssl_TI_Hash*)sha256, devId);
 }
 
-int wc_InitSha256(Sha256* sha256) { return wc_InitSha256_ex(sha256, NULL, INVALID_DEVID); }
-
-/* NOTE: unlike the other algorithms in this file, SHA-256 streams full
- * blocks to the DTHE hardware as they arrive (see shaStreamUpdate()),
- * instead of buffering the whole message. wolfssl_TI_Hash::hash[64] (dead
- * space here, WOLFSSL_NO_HASH_RAW) holds the leftover partial block;
- * ::used is the leftover byte count; ::msg is repurposed as a "have we
- * streamed a block to hardware yet" sentinel (NULL = no, non-NULL = yes).
- * ::len is unused. Once non-NULL, Copy()/GetHash() can no longer produce
- * a correct result (the hardware holds no rewindable intermediate state)
- * and return BAD_STATE_E instead. */
+int wc_InitSha256(Sha256* sha256)
+{
+    return wc_InitSha256_ex(sha256, NULL, INVALID_DEVID);
+}
 
 int wc_Sha256Update(Sha256* sha256, const byte* data, word32 len)
 {
-    wolfssl_TI_Hash *b = (wolfssl_TI_Hash*)sha256;
-    if (b == NULL) return BAD_FUNC_ARG;
-    return shaStreamUpdate(b->hash, &b->used, WC_SHA256_BLOCK_SIZE,
-                           DTHE_SHA_ALGO_SHA256, (void**)&b->msg, data, len);
+    return hashUpdate((TiHashBuf*)sha256, data, len,
+                      DTHE_SHA_ALGO_SHA256);
 }
 
 int wc_Sha256Final(Sha256* sha256, byte* hash)
 {
-    wolfssl_TI_Hash *b = (wolfssl_TI_Hash*)sha256;
-    int ret;
-    if (b == NULL) return BAD_FUNC_ARG;
-    ret = shaStreamFinal(b->hash, b->used, DTHE_SHA_ALGO_SHA256, hash,
-                         SHA256_DIGEST_SIZE);
-    b->used = 0;
-    b->msg  = NULL;
-    return ret;
+    return tiHashFinal((TiHashBuf*)sha256, hash, SHA256_DIGEST_SIZE,
+                       DTHE_SHA_ALGO_SHA256);
 }
 
 int wc_Sha256GetHash(Sha256* sha256, byte* hash)
 {
-    wolfssl_TI_Hash *b = (wolfssl_TI_Hash*)sha256;
-    if (b == NULL) return BAD_FUNC_ARG;
-    if (b->msg != NULL) return BAD_STATE_E;
-    return shaOneShot(b->hash, b->used, hash, SHA256_DIGEST_SIZE,
-                      DTHE_SHA_ALGO_SHA256);
+    return tiHashGetHash((TiHashBuf*)sha256, hash, SHA256_DIGEST_SIZE,
+                         DTHE_SHA_ALGO_SHA256);
 }
 
 int wc_Sha256Copy(Sha256* src, Sha256* dst)
 {
-    wolfssl_TI_Hash *s = (wolfssl_TI_Hash*)src;
-    wolfssl_TI_Hash *d = (wolfssl_TI_Hash*)dst;
-    if (src == NULL || dst == NULL) return BAD_FUNC_ARG;
-    if (s->msg != NULL) return BAD_STATE_E;
-    d->msg  = NULL;
-    d->len  = 0;
-    d->used = s->used;
-    XMEMCPY(d->hash, s->hash, sizeof(d->hash));
-    return 0;
+    return tiHashCopy((wolfssl_TI_Hash*)src, (wolfssl_TI_Hash*)dst);
 }
 
 int wc_Sha256Hash(const byte* data, word32 len, byte* hash)
@@ -480,20 +577,12 @@ int wc_Sha256Hash(const byte* data, word32 len, byte* hash)
                       DTHE_SHA_ALGO_SHA256);
 }
 
-void wc_Sha256Free(Sha256* sha256)
-{
-    wolfssl_TI_Hash *b = (wolfssl_TI_Hash*)sha256;
-    if (b == NULL) return;
-    if (b->msg != NULL)
-        shaStreamAbort(b->hash, b->used, DTHE_SHA_ALGO_SHA256);
-    b->used = 0;
-    b->msg  = NULL;
-}
+void wc_Sha256Free(Sha256* sha256) { hashFreeBuf((TiHashBuf*)sha256); }
 
 #endif /* !NO_SHA256 */
 
 /* ======================================================================== */
-/* SHA-384                                                                  */
+/* SHA-384 / SHA-512  (struct wc_Sha512 from sha512.h)                      */
 /* ======================================================================== */
 
 #if defined(WOLFSSL_SHA384)
@@ -502,156 +591,118 @@ int wc_InitSha384_ex(wc_Sha384* sha, void* heap, int devId)
 {
     if (sha == NULL) return BAD_FUNC_ARG;
     if (!wolfSSL_TI_CCMInit()) return WC_HW_E;
-    (void)heap; (void)devId;
-    sha->heap = NULL;
-    sha->heap = XMALLOC(sizeof(TiHashBuf), NULL, DYNAMIC_TYPE_TMP_BUFFER);
-    if (sha->heap == NULL) return MEMORY_E;
-    return hashInitBuf((TiHashBuf*)sha->heap);
+    sha->heap = heap;
+#ifdef WOLF_CRYPTO_CB
+    sha->devId  = devId;
+    sha->devCtx = NULL;
+#else
+    (void)devId;
+#endif
+    hashInitBuf(TI_SHA512_BUF(sha));
+    return 0;
 }
 
-int wc_InitSha384(wc_Sha384* sha) { return wc_InitSha384_ex(sha, NULL, INVALID_DEVID); }
+int wc_InitSha384(wc_Sha384* sha)
+{
+    return wc_InitSha384_ex(sha, NULL, INVALID_DEVID);
+}
 
 int wc_Sha384Update(wc_Sha384* sha, const byte* data, word32 len)
 {
-    if (sha == NULL || sha->heap == NULL) return BAD_FUNC_ARG;
-    return hashUpdateBuf((TiHashBuf*)sha->heap, data, len);
+    if (sha == NULL) return BAD_FUNC_ARG;
+    return hashUpdate(TI_SHA512_BUF(sha), data, len, DTHE_SHA_ALGO_SHA384);
 }
 
 int wc_Sha384Final(wc_Sha384* sha, byte* hash)
 {
-    TiHashBuf *b;
-    int ret;
-    if (sha == NULL || sha->heap == NULL) return BAD_FUNC_ARG;
-    b = (TiHashBuf*)sha->heap;
-    ret = shaOneShot(b->msg, b->used, hash, WC_SHA384_DIGEST_SIZE,
-                     DTHE_SHA_ALGO_SHA384);
-    hashFreeBuf(b);
-    sha->heap = NULL;
-    return ret;
+    if (sha == NULL) return BAD_FUNC_ARG;
+    return tiHashFinal(TI_SHA512_BUF(sha), hash, WC_SHA384_DIGEST_SIZE,
+                       DTHE_SHA_ALGO_SHA384);
 }
 
 int wc_Sha384GetHash(wc_Sha384* sha, byte* hash)
 {
-    if (sha == NULL || sha->heap == NULL) return BAD_FUNC_ARG;
-    return shaOneShot(((TiHashBuf*)sha->heap)->msg,
-                      ((TiHashBuf*)sha->heap)->used,
-                      hash, WC_SHA384_DIGEST_SIZE, DTHE_SHA_ALGO_SHA384);
+    if (sha == NULL) return BAD_FUNC_ARG;
+    return tiHashGetHash(TI_SHA512_BUF(sha), hash, WC_SHA384_DIGEST_SIZE,
+                         DTHE_SHA_ALGO_SHA384);
 }
 
 int wc_Sha384Copy(wc_Sha384* src, wc_Sha384* dst)
 {
-    TiHashBuf *s, *d;
     if (src == NULL || dst == NULL) return BAD_FUNC_ARG;
-    dst->heap = XMALLOC(sizeof(TiHashBuf), NULL, DYNAMIC_TYPE_TMP_BUFFER);
-    if (dst->heap == NULL) return MEMORY_E;
-    d = (TiHashBuf*)dst->heap;
-    hashInitBuf(d);
-    if (src->heap != NULL) {
-        s = (TiHashBuf*)src->heap;
-        if (s->used > 0) return hashUpdateBuf(d, s->msg, s->used);
-    }
-    return 0;
+    dst->heap = src->heap;
+#ifdef WOLF_CRYPTO_CB
+    dst->devId  = src->devId;
+    dst->devCtx = src->devCtx;
+#endif
+    return tiHashCopyBuf(TI_SHA512_BUF(src), TI_SHA512_BUF(dst));
 }
 
 void wc_Sha384Free(wc_Sha384* sha)
 {
-    if (sha && sha->heap) {
-        hashFreeBuf((TiHashBuf*)sha->heap);
-        XFREE(sha->heap, NULL, DYNAMIC_TYPE_TMP_BUFFER);
-        sha->heap = NULL;
-    }
+    if (sha == NULL) return;
+    hashFreeBuf(TI_SHA512_BUF(sha));
 }
 
 #endif /* WOLFSSL_SHA384 */
 
-/* ======================================================================== */
-/* SHA-512                                                                  */
-/* ======================================================================== */
-
 #if defined(WOLFSSL_SHA512)
-
-/* SHA-512 streams full 128-byte blocks to the DTHE hardware as they arrive
- * (see shaStreamUpdate()), instead of buffering the whole message. ::started
- * is a "have we streamed a block to hardware yet" sentinel (NULL = no); once
- * non-NULL, Copy()/GetHash() return BAD_STATE_E instead of a wrong result,
- * since the hardware holds no rewindable intermediate state. */
-typedef struct {
-    byte   leftover[WC_SHA512_BLOCK_SIZE];
-    word32 leftoverLen;
-    void*  started;
-} TiSha512Stream;
 
 int wc_InitSha512_ex(wc_Sha512* sha, void* heap, int devId)
 {
     if (sha == NULL) return BAD_FUNC_ARG;
     if (!wolfSSL_TI_CCMInit()) return WC_HW_E;
-    (void)heap; (void)devId;
-    sha->heap = XMALLOC(sizeof(TiSha512Stream), NULL, DYNAMIC_TYPE_TMP_BUFFER);
-    if (sha->heap == NULL) return MEMORY_E;
-    XMEMSET(sha->heap, 0, sizeof(TiSha512Stream));
+    sha->heap = heap;
+#ifdef WOLF_CRYPTO_CB
+    sha->devId  = devId;
+    sha->devCtx = NULL;
+#else
+    (void)devId;
+#endif
+    hashInitBuf(TI_SHA512_BUF(sha));
     return 0;
 }
 
-int wc_InitSha512(wc_Sha512* sha) { return wc_InitSha512_ex(sha, NULL, INVALID_DEVID); }
+int wc_InitSha512(wc_Sha512* sha)
+{
+    return wc_InitSha512_ex(sha, NULL, INVALID_DEVID);
+}
 
 int wc_Sha512Update(wc_Sha512* sha, const byte* data, word32 len)
 {
-    TiSha512Stream *st;
-    if (sha == NULL || sha->heap == NULL) return BAD_FUNC_ARG;
-    st = (TiSha512Stream*)sha->heap;
-    return shaStreamUpdate(st->leftover, &st->leftoverLen,
-                           WC_SHA512_BLOCK_SIZE, DTHE_SHA_ALGO_SHA512,
-                           &st->started, data, len);
+    if (sha == NULL) return BAD_FUNC_ARG;
+    return hashUpdate(TI_SHA512_BUF(sha), data, len, DTHE_SHA_ALGO_SHA512);
 }
 
 int wc_Sha512Final(wc_Sha512* sha, byte* hash)
 {
-    TiSha512Stream *st;
-    int ret;
-    if (sha == NULL || sha->heap == NULL) return BAD_FUNC_ARG;
-    st = (TiSha512Stream*)sha->heap;
-    ret = shaStreamFinal(st->leftover, st->leftoverLen, DTHE_SHA_ALGO_SHA512,
-                         hash, WC_SHA512_DIGEST_SIZE);
-    XFREE(sha->heap, NULL, DYNAMIC_TYPE_TMP_BUFFER);
-    sha->heap = NULL;
-    return ret;
+    if (sha == NULL) return BAD_FUNC_ARG;
+    return tiHashFinal(TI_SHA512_BUF(sha), hash, WC_SHA512_DIGEST_SIZE,
+                       DTHE_SHA_ALGO_SHA512);
 }
 
 int wc_Sha512GetHash(wc_Sha512* sha, byte* hash)
 {
-    TiSha512Stream *st;
-    if (sha == NULL || sha->heap == NULL) return BAD_FUNC_ARG;
-    st = (TiSha512Stream*)sha->heap;
-    if (st->started != NULL) return BAD_STATE_E;
-    return shaOneShot(st->leftover, st->leftoverLen, hash,
-                      WC_SHA512_DIGEST_SIZE, DTHE_SHA_ALGO_SHA512);
+    if (sha == NULL) return BAD_FUNC_ARG;
+    return tiHashGetHash(TI_SHA512_BUF(sha), hash, WC_SHA512_DIGEST_SIZE,
+                         DTHE_SHA_ALGO_SHA512);
 }
 
 int wc_Sha512Copy(wc_Sha512* src, wc_Sha512* dst)
 {
-    TiSha512Stream *s, *d;
-    if (src == NULL || dst == NULL || src->heap == NULL) return BAD_FUNC_ARG;
-    s = (TiSha512Stream*)src->heap;
-    if (s->started != NULL) return BAD_STATE_E;
-    dst->heap = XMALLOC(sizeof(TiSha512Stream), NULL, DYNAMIC_TYPE_TMP_BUFFER);
-    if (dst->heap == NULL) return MEMORY_E;
-    d = (TiSha512Stream*)dst->heap;
-    XMEMSET(d, 0, sizeof(*d));
-    d->leftoverLen = s->leftoverLen;
-    XMEMCPY(d->leftover, s->leftover, sizeof(d->leftover));
-    return 0;
+    if (src == NULL || dst == NULL) return BAD_FUNC_ARG;
+    dst->heap = src->heap;
+#ifdef WOLF_CRYPTO_CB
+    dst->devId  = src->devId;
+    dst->devCtx = src->devCtx;
+#endif
+    return tiHashCopyBuf(TI_SHA512_BUF(src), TI_SHA512_BUF(dst));
 }
 
 void wc_Sha512Free(wc_Sha512* sha)
 {
-    TiSha512Stream *st;
-    if (sha && sha->heap) {
-        st = (TiSha512Stream*)sha->heap;
-        if (st->started != NULL)
-            shaStreamAbort(st->leftover, st->leftoverLen, DTHE_SHA_ALGO_SHA512);
-        XFREE(sha->heap, NULL, DYNAMIC_TYPE_TMP_BUFFER);
-        sha->heap = NULL;
-    }
+    if (sha == NULL) return;
+    hashFreeBuf(TI_SHA512_BUF(sha));
 }
 
 #endif /* WOLFSSL_SHA512 */
@@ -660,21 +711,15 @@ void wc_Sha512Free(wc_Sha512* sha)
 /* One-shot hash convenience wrappers                                       */
 /* wolfcrypt/src/hash.c omits its own copies of wc_Md5Hash_ex/wc_ShaHash_ex/ */
 /* wc_Sha256Hash_ex when WOLFSSL_TI_HASH is defined, expecting the TI port  */
-/* to provide them.                                                         */
+/* to provide them. They go straight to the engine (no buffering, so the    */
+/* WOLFSSL_TI_HASH_MAX_BUF limit does not apply).                           */
 /* ------------------------------------------------------------------------ */
 #if !defined(NO_MD5)
 int wc_Md5Hash_ex(const byte* data, word32 len, byte* hash,
     void* heap, int devId)
 {
-    int ret;
-    Md5 md5;
-
-    if ((ret = wc_InitMd5_ex(&md5, heap, devId)) != 0)
-        return ret;
-    if ((ret = wc_Md5Update(&md5, data, len)) == 0)
-        ret = wc_Md5Final(&md5, hash);
-    wc_Md5Free(&md5);
-    return ret;
+    (void)heap; (void)devId;
+    return wc_Md5Hash(data, len, hash);
 }
 #endif /* !NO_MD5 */
 
@@ -682,15 +727,8 @@ int wc_Md5Hash_ex(const byte* data, word32 len, byte* hash,
 int wc_ShaHash_ex(const byte* data, word32 len, byte* hash,
     void* heap, int devId)
 {
-    int ret;
-    Sha sha;
-
-    if ((ret = wc_InitSha_ex(&sha, heap, devId)) != 0)
-        return ret;
-    if ((ret = wc_ShaUpdate(&sha, data, len)) == 0)
-        ret = wc_ShaFinal(&sha, hash);
-    wc_ShaFree(&sha);
-    return ret;
+    (void)heap; (void)devId;
+    return wc_ShaHash(data, len, hash);
 }
 #endif /* !NO_SHA */
 
@@ -698,15 +736,8 @@ int wc_ShaHash_ex(const byte* data, word32 len, byte* hash,
 int wc_Sha256Hash_ex(const byte* data, word32 len, byte* hash,
     void* heap, int devId)
 {
-    int ret;
-    Sha256 sha256;
-
-    if ((ret = wc_InitSha256_ex(&sha256, heap, devId)) != 0)
-        return ret;
-    if ((ret = wc_Sha256Update(&sha256, data, len)) == 0)
-        ret = wc_Sha256Final(&sha256, hash);
-    wc_Sha256Free(&sha256);
-    return ret;
+    (void)heap; (void)devId;
+    return wc_Sha256Hash(data, len, hash);
 }
 #endif /* !NO_SHA256 */
 

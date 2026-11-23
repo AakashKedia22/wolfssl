@@ -1,4 +1,4 @@
-/* port/ti/ti-ecc.c
+/* port/ti-am26xx/ti-ecc.c
  *
  * Copyright (C) 2006-2026 wolfSSL Inc.
  *
@@ -26,8 +26,9 @@
 
 #include <wolfssl/wolfcrypt/settings.h>
 #include <wolfssl/wolfcrypt/types.h>
+#include "ti-am26xx.h"
 
-#if defined(WOLFSSL_TI_CRYPT) && defined(HAVE_ECC)
+#if defined(WOLFSSL_TI_ECC) && defined(HAVE_ECC)
 
 #ifdef __cplusplus
     extern "C" {
@@ -38,786 +39,720 @@
 #include <wolfssl/wolfcrypt/error-crypt.h>
 #include <wolfssl/wolfcrypt/ecc.h>
 #include <wolfssl/wolfcrypt/random.h>
-#include <wolfssl/wolfcrypt/hash.h>
-#include <wolfssl/wolfcrypt/integer.h>
-#include <wolfssl/wolfcrypt/port/ti/ti-ccm.h>
-#include "ti-am26xx.h"
+#include <wolfssl/wolfcrypt/wolfmath.h>
+#include <wolfssl/wolfcrypt/cryptocb.h>
+#include <wolfssl/wolfcrypt/asn.h>
 
-#ifdef WOLF_CRYPTO_CB
-    #include <wolfssl/wolfcrypt/cryptocb.h>
-#endif
-
-#ifndef NO_ASN
-    #include <wolfssl/wolfcrypt/asn.h>
+#ifdef NO_INLINE
+    #include <wolfssl/wolfcrypt/misc.h>
+#else
+    #define WOLFSSL_MISC_INCLUDED
+    #include <wolfcrypt/src/misc.c>
 #endif
 
 #include <security_common/drivers/crypto/asym_crypt.h>
 #include <modules/ecdsa/ecdsa.h>
 
-/* ------------------------------------------------------------------------ */
-/* TI curve IDs (Ecdsa_getPrimeCurve) for the wolfSSL curves we support.     */
-/*                                                                           */
-/* These are the curveId values the TIFS-MCU ECDSA module (modules/ecdsa)    */
-/* accepts. They differ from wolfSSL's ECC_*_R1 curve ids.                   */
-/* ------------------------------------------------------------------------ */
-#define TI_ECDSA_CURVE_P256  (8U)   /* prime256v1  */
-#define TI_ECDSA_CURVE_P384  (10U)  /* secp384r1   */
-#define TI_ECDSA_CURVE_P521  (11U)  /* secp521r1   */
-#define TI_ECDSA_CURVE_BRAINPOOLP512R1 (6U)
+/* PKA ECC through WOLF_CRYPTO_CB:
+ *  - ECDSA sign / verify (the DER APIs wc_ecc_sign_hash / wc_ecc_verify_hash
+ *    and everything layered on them),
+ *  - ECDH shared secret (wc_ecc_shared_secret),
+ *  - key generation (d from wolfSSL's DRBG via wc_ecc_gen_k, Q = d*G on the
+ *    PKA) and public key derivation (wc_ecc_make_pub).
+ * Not offloaded (software): the mp_int r,s *_ex APIs, key checks
+ * (EC_CHECK_PUB_KEY), RSA keygen (not implemented in TIFS), and the TIFS
+ * hardware private key generation / driver-chosen nonce (raw TRNG, bypasses
+ * the DRBG). The callback runs BEFORE wolfSSL's own argument checks for ECDH
+ * and keygen, so the relevant checks are replicated here; anything unusual
+ * returns CRYPTOCB_UNAVAILABLE so software handles (and reports) it. */
 
-/* ------------------------------------------------------------------------ */
-/* Big integer helpers -- same "bigint" format as the RSA port.              */
-/* ------------------------------------------------------------------------ */
-
-static void tiEccBytesToBigInt(const byte* bytes, word32 byteLen, uint32_t* out)
-{
-    word32 words = (byteLen + 3u) / 4u;
-    word32 i;
-
-    out[0] = words;
-    for (i = 0; i < words; i++) {
-        uint32_t val = 0;
-        word32 s;
-        for (s = 0; s < 4u; s++) {
-            int byteIdx = (int)byteLen - (int)(4u * i) - 1 - (int)s;
-            if (byteIdx >= 0)
-                val |= ((uint32_t)bytes[byteIdx]) << (8u * s);
-        }
-        out[1u + i] = val;
-    }
-}
-
-/* bigint -> big-endian bytes, zero-padded to exactly byteLen bytes */
-static void tiEccBigIntToBytes(const uint32_t* in, word32 byteLen, byte* out)
-{
-    word32 i;
-
-    XMEMSET(out, 0, byteLen);
-    for (i = 0; i < in[0]; i++) {
-        uint32_t val = in[1u + i];
-        word32 s;
-        for (s = 0; s < 4u; s++) {
-            int byteIdx = (int)(4u * i) + (int)s;
-            if (byteIdx < (int)byteLen)
-                out[byteLen - 1u - (word32)byteIdx] = (byte)(val >> (8u * s));
-        }
-    }
-}
-
-static int tiEccBigIntToMp(const uint32_t* big, word32 byteLen, mp_int* mp)
-{
-    byte* buf;
-    int ret;
-
-    if (big == NULL || mp == NULL)
-        return BAD_FUNC_ARG;
-
-    buf = (byte*)XMALLOC(byteLen, NULL, DYNAMIC_TYPE_TMP_BUFFER);
-    if (buf == NULL)
-        return MEMORY_E;
-
-    tiEccBigIntToBytes(big, byteLen, buf);
-    ret = mp_read_unsigned_bin(mp, buf, (int)byteLen);
-
-    XFREE(buf, NULL, DYNAMIC_TYPE_TMP_BUFFER);
-    return ret;
-}
-
-static int tiEccMpToBigInt(const mp_int* mp, word32 byteLen, uint32_t* out)
-{
-    byte* buf;
-    int ret;
-
-    if (mp == NULL || out == NULL)
-        return BAD_FUNC_ARG;
-
-    buf = (byte*)XMALLOC(byteLen, NULL, DYNAMIC_TYPE_TMP_BUFFER);
-    if (buf == NULL)
-        return MEMORY_E;
-
-    ret = mp_to_unsigned_bin_len((mp_int*)mp, buf, (int)byteLen);
-    if (ret == MP_OKAY)
-        tiEccBytesToBigInt(buf, byteLen, out);
-
-    XFREE(buf, NULL, DYNAMIC_TYPE_TMP_BUFFER);
-    return ret;
-}
-
-/* ------------------------------------------------------------------------ */
-/* Curve helpers                                                            */
-/* ------------------------------------------------------------------------ */
-
-static int tiEccMapCurve(int wolfCurveId, uint32_t* tiCurveId)
-{
-    switch (wolfCurveId) {
-        case ECC_SECP256R1:
-            *tiCurveId = TI_ECDSA_CURVE_P256;
-            return 0;
-        case ECC_SECP384R1:
-            *tiCurveId = TI_ECDSA_CURVE_P384;
-            return 0;
-        case ECC_SECP521R1:
-            *tiCurveId = TI_ECDSA_CURVE_P521;
-            return 0;
-        case ECC_BRAINPOOLP512R1:
-            *tiCurveId = TI_ECDSA_CURVE_BRAINPOOLP512R1;
-            return 0;
-        default:
-            return ECC_CURVE_OID_E;
-    }
-}
-
-/* Populate an AsymCrypt_ECPrimeCurveP (and the order bit length) for a
- * wolfSSL curve id. */
-static int tiEccGetCurve(int wolfCurveId, struct AsymCrypt_ECPrimeCurveP* cp,
-                         ECDSA_primeCurve* raw)
-{
-    uint32_t tiCurveId;
-    word32 words;
-    int ret;
-
-    ret = tiEccMapCurve(wolfCurveId, &tiCurveId);
-    if (ret != 0)
-        return ret;
-
-    if (Ecdsa_getPrimeCurve(tiCurveId, raw) != ECDSA_RETURN_SUCCESS)
-        return ECC_CURVE_OID_E;
-
-    /* Each parameter array is a bigint: [wordCount, words...]. Copy the
-     * full (wordCount + 1) words; this handles P-521 correctly where a
-     * byte-length heuristic would truncate the final partial word. */
-    words = raw->prime[0] + 1u;
-    XMEMSET(cp, 0, sizeof(*cp));
-    XMEMCPY(cp->prime, raw->prime, words * sizeof(uint32_t));
-    XMEMCPY(cp->order, raw->order, words * sizeof(uint32_t));
-    XMEMCPY(cp->a,     raw->A,     words * sizeof(uint32_t));
-    XMEMCPY(cp->b,     raw->B,     words * sizeof(uint32_t));
-    XMEMCPY(cp->g.x,   raw->gX,    words * sizeof(uint32_t));
-    XMEMCPY(cp->g.y,   raw->gY,    words * sizeof(uint32_t));
-
-    return 0;
-}
-
-/* Select an ecc_set for this key from a key size or a curve id. Mirrors
- * wc_ecc_set_curve(). */
-static int tiEccSetCurve(ecc_key* key, int keysize, int curve_id)
-{
-    int x;
-
-    if (key == NULL || (keysize <= 0 && curve_id < 0))
-        return BAD_FUNC_ARG;
-    if (keysize > ECC_MAXSIZE)
-        return ECC_BAD_ARG_E;
-
-    key->idx = 0;
-    key->dp  = NULL;
-
-    for (x = 0; ecc_sets[x].size != 0; x++) {
-        if (curve_id > ECC_CURVE_DEF) {
-            if (curve_id == ecc_sets[x].id)
-                break;
-        }
-        else if (keysize <= ecc_sets[x].size) {
-            break;
-        }
-    }
-    if (ecc_sets[x].size == 0)
-        return ECC_CURVE_OID_E;
-
-    key->idx = x;
-    key->dp  = &ecc_sets[x];
-
-    return 0;
-}
-
-/* Truncate/reduce a digest to the curve's order bit length, exactly as the
- * software ECDSA does: keep the left-most orderBitlen bits. */
-static word32 tiEccReduceHash(const byte* in, word32 inlen,
-                              uint32_t orderBitlen, byte* out)
-{
-    word32 orderBytes = (orderBitlen + 7u) / 8u;
-    word32 hlen = (inlen < orderBytes) ? inlen : orderBytes;
-
-    XMEMSET(out, 0, orderBytes);
-    XMEMCPY(out, in, hlen);
-    if ((8u * hlen) > orderBitlen)
-        out[hlen - 1u] &= (byte)(0xFFu >> (8u * hlen - orderBitlen));
-
-    return hlen;
-}
-
-/* ------------------------------------------------------------------------ */
-/* wc_ecc_init / wc_ecc_init_ex                                             */
-/* ------------------------------------------------------------------------ */
-int wc_ecc_init(ecc_key* key)
-{
-    return wc_ecc_init_ex(key, NULL, INVALID_DEVID);
-}
-
-int wc_ecc_init_ex(ecc_key* key, void* heap, int devId)
-{
-    int ret = 0;
-
-    (void)devId;
-
-    if (key == NULL)
-        return BAD_FUNC_ARG;
-
-    XMEMSET(key, 0, sizeof(ecc_key));
-    key->state = 0; /* ECC_STATE_NONE */
-
-#ifdef ALT_ECC_SIZE
-    key->pubkey.x = (mp_int*)&key->pubkey.xyz[0];
-    key->pubkey.y = (mp_int*)&key->pubkey.xyz[1];
-    key->pubkey.z = (mp_int*)&key->pubkey.xyz[2];
-    alt_fp_init(key->pubkey.x);
-    alt_fp_init(key->pubkey.y);
-    alt_fp_init(key->pubkey.z);
-    key->k = (mp_int*)key->ka;
-    alt_fp_init(key->k);
-#else
-    ret = mp_init_multi(key->k, key->pubkey.x, key->pubkey.y, key->pubkey.z,
-                        NULL, NULL);
-    if (ret != MP_OKAY)
-        return MEMORY_E;
+#ifndef WOLFSSL_TI_ECC_SIGN_RETRIES
+    #define WOLFSSL_TI_ECC_SIGN_RETRIES 8
 #endif
 
-    key->type = ECC_PUBLICKEY;
-    key->heap = heap;
+#define TI_ECC_MAX_BYTES  EC_PARAM_MAXLEN       /* 68, independent of wolfSSL */
+#define TI_ECC_BN_WORDS   ECDSA_MAX_LENGTH      /* 18 incl. length word */
 
+/* ---- curve table ---- */
+
+static const struct {
+    int      wcId;
+    uint32_t tiId;
+} tiEccCurves[] = {
+    { ECC_SECP256R1,        8U },
+    { ECC_SECP384R1,       10U },
+    { ECC_SECP521R1,       11U },
+    { ECC_BRAINPOOLP512R1,  6U }   /* only if wolfSSL enables the curve */
+};
+
+typedef struct {
+    struct AsymCrypt_ECPrimeCurveP cp;
+    word32   words;        /* cp.prime[0] */
+    word32   orderBits;    /* ECDSA_primeCurve.orderBitlen */
+    word32   bytes;        /* key->dp->size */
+    uint32_t curveType;    /* passed through, ignored by the driver */
+} TiEccCurve;
+
+/* Copy one TIFS curve parameter by its own length (the TIFS arrays are not
+ * all prime[0]+1 words long) into a zero-filled driver array. */
+static int tiEccCopyBn(uint32_t* dst, const uint32_t* src)
+{
+    if (src == NULL || src[0] == 0U || src[0] > TI_ECC_BN_WORDS - 1U)
+        return BAD_FUNC_ARG;
+
+    XMEMSET(dst, 0, TI_ECC_BN_WORDS * sizeof(uint32_t));
+    XMEMCPY(dst, src, (src[0] + 1U) * sizeof(uint32_t));
     return 0;
 }
 
-/* ------------------------------------------------------------------------ */
-/* wc_ecc_free                                                              */
-/* ------------------------------------------------------------------------ */
-int wc_ecc_free(ecc_key* key)
+/* Ecdsa_getPrimeCurve() now goes through FIH (fault injection hardening)
+ * with TRNG reads on every call, so the resolved curve is cached per table
+ * entry. The data is constant; a concurrent first fill writes identical
+ * bytes and `valid` is set last. */
+static struct {
+    TiEccCurve c;
+    int        valid;
+} tiEccCache[sizeof(tiEccCurves) / sizeof(tiEccCurves[0])];
+
+static int tiEccLoadCurve(const ecc_key* key, TiEccCurve* c)
 {
-    if (key == NULL)
+    ECDSA_primeCurve raw;
+    size_t i;
+    int ret;
+
+    if (key->dp == NULL)
+        return WC_NO_ERR_TRACE(CRYPTOCB_UNAVAILABLE);
+
+    for (i = 0; i < sizeof(tiEccCurves) / sizeof(tiEccCurves[0]); i++) {
+        if (tiEccCurves[i].wcId == key->dp->id)
+            break;
+    }
+    if (i == sizeof(tiEccCurves) / sizeof(tiEccCurves[0]))
+        return WC_NO_ERR_TRACE(CRYPTOCB_UNAVAILABLE);
+
+    if (tiEccCache[i].valid) {
+        XMEMCPY(c, &tiEccCache[i].c, sizeof(*c));
         return 0;
+    }
 
-    mp_clear(key->pubkey.x);
-    mp_clear(key->pubkey.y);
-    mp_clear(key->pubkey.z);
+    if (Ecdsa_getPrimeCurve(tiEccCurves[i].tiId, &raw) !=
+            ECDSA_RETURN_SUCCESS)
+        return WC_NO_ERR_TRACE(CRYPTOCB_UNAVAILABLE);
 
-#ifdef ALT_ECC_SIZE
-    if (key->k != NULL)
-#endif
-        mp_forcezero(key->k);
+    XMEMSET(&c->cp, 0, sizeof(c->cp));
+    ret = tiEccCopyBn(c->cp.prime, raw.prime);
+    if (ret == 0) ret = tiEccCopyBn(c->cp.order, raw.order);
+    if (ret == 0) ret = tiEccCopyBn(c->cp.a, raw.A);
+    if (ret == 0) ret = tiEccCopyBn(c->cp.b, raw.B);
+    if (ret == 0) ret = tiEccCopyBn(c->cp.g.x, raw.gX);
+    if (ret == 0) ret = tiEccCopyBn(c->cp.g.y, raw.gY);
+    if (ret != 0)
+        return WC_NO_ERR_TRACE(CRYPTOCB_UNAVAILABLE);
 
+    c->words     = c->cp.prime[0];
+    c->orderBits = raw.orderBitlen;
+    c->bytes     = (word32)key->dp->size;
+    c->curveType = (uint32_t)raw.curveType;
+
+    /* Driver preconditions (size, order[0] == size) and consistency with the
+     * wolfSSL curve. */
+    if (c->words <= 2U || c->words > TI_ECC_BN_WORDS - 1U ||
+            c->cp.order[0] != c->words ||
+            c->bytes == 0U || c->bytes > TI_ECC_MAX_BYTES ||
+            wolfSSL_TI_PkaWords(c->bytes) != c->words ||
+            (c->orderBits + 7U) / 8U != c->bytes)
+        return WC_NO_ERR_TRACE(CRYPTOCB_UNAVAILABLE);
+
+    XMEMCPY(&tiEccCache[i].c, c, sizeof(*c));
+    tiEccCache[i].valid = 1;
     return 0;
 }
 
-/* ------------------------------------------------------------------------ */
-/* wc_ecc_make_key / wc_ecc_make_key_ex / wc_ecc_make_key_ex2               */
-/* ------------------------------------------------------------------------ */
-int wc_ecc_make_key(WC_RNG* rng, int keysize, ecc_key* key)
+/* ---- helpers ---- */
+
+/* Digest -> bigint per FIPS 186-4 6.4: leftmost orderBits bits (right shift
+ * for a non byte-aligned order, never masking). */
+static void tiEccHashToBigInt(const byte* hash, word32 hashLen,
+                              const TiEccCurve* c, uint32_t* out)
 {
-    return wc_ecc_make_key_ex(rng, keysize, key, ECC_CURVE_DEF);
-}
+    byte e[TI_ECC_MAX_BYTES];
+    word32 len = (hashLen < c->bytes) ? hashLen : c->bytes;
 
-int wc_ecc_make_key_ex(WC_RNG* rng, int keysize, ecc_key* key, int curve_id)
-{
-    return wc_ecc_make_key_ex2(rng, keysize, key, curve_id, 0);
-}
-
-int wc_ecc_make_key_ex2(WC_RNG* rng, int keysize, ecc_key* key, int curve_id,
-                        int flags)
-{
-    int err;
-    AsymCrypt_Handle h;
-    struct AsymCrypt_ECPrimeCurveP cp;
-    ECDSA_primeCurve raw;
-    uint32_t priv[ECDSA_MAX_LENGTH];
-    struct AsymCrypt_ECPoint pub;
-    struct AsymCrypt_ECPoint pubCheck;
-    AsymCrypt_Return_t st = ASYM_CRYPT_RETURN_FAILURE;
-    word32 orderBytes;
-
-    (void)rng;
-
-    if (key == NULL || rng == NULL)
-        return BAD_FUNC_ARG;
-
-    err = tiEccSetCurve(key, keysize, curve_id);
-    if (err != 0)
-        return err;
-
-    key->flags = (word32)flags;
-
-#ifdef WOLF_CRYPTO_CB
-    #ifndef WOLF_CRYPTO_CB_FIND
-    if (key->devId != INVALID_DEVID)
-    #endif
-    {
-        err = wc_CryptoCb_MakeEccKey(rng, keysize, key, curve_id);
-        if (err != WC_NO_ERR_TRACE(CRYPTOCB_UNAVAILABLE))
-            return err;
-        /* fall-through when unavailable and use the PKA */
-    }
-#endif
-#ifdef WOLF_CRYPTO_CB_ONLY_ECC
-    return NO_VALID_DEVID;
-#endif
-
-    h = wolfSSL_TI_getAsymCryptHandle();
-    if (h == NULL)
-        return WC_HW_E;
-
-    err = tiEccGetCurve(key->dp->id, &cp, &raw);
-    if (err != 0)
-        return err;
-
-    orderBytes = (word32)key->dp->size;
-
-    wolfSSL_TI_lockCCM();
-    st = AsymCrypt_ECDSAKeyGenPrivate(h, &cp, priv, (uint32_t)raw.curveType);
-    if (st == ASYM_CRYPT_RETURN_SUCCESS) {
-        st = AsymCrypt_ECDSAKeyGenPublic(h, &cp, &pub, priv,
-                                         (uint32_t)raw.curveType);
-    }
-    wolfSSL_TI_unlockCCM();
-    if (st != ASYM_CRYPT_RETURN_SUCCESS)
-        return WC_HW_E;
-
-    err = tiEccBigIntToMp(priv, orderBytes, key->k);
-    if (err == 0)
-        err = tiEccBigIntToMp(pub.x, orderBytes, key->pubkey.x);
-    if (err == 0)
-        err = tiEccBigIntToMp(pub.y, orderBytes, key->pubkey.y);
-
-    /* Self-test: derive the public key from the private key and compare. */
-    XMEMSET(&pubCheck, 0, sizeof(pubCheck));
-    if (err == 0) {
-        uint32_t privCheck[ECDSA_MAX_LENGTH];
-        XMEMCPY(privCheck, priv, sizeof(privCheck));
-        wolfSSL_TI_lockCCM();
-        st = AsymCrypt_ECDSAKeyGenPublic(h, &cp, &pubCheck, privCheck,
-                                         (uint32_t)raw.curveType);
-        wolfSSL_TI_unlockCCM();
-        if (st != ASYM_CRYPT_RETURN_SUCCESS ||
-            XMEMCMP(pubCheck.x, pub.x, sizeof(pub.x)) != 0 ||
-            XMEMCMP(pubCheck.y, pub.y, sizeof(pub.y)) != 0) {
-            err = WC_HW_E;
+    XMEMCPY(e, hash, len);
+    if (8U * hashLen > c->orderBits) {
+        /* 0..7; non-zero only for P-521 with digests of 66+ bytes */
+        word32 shift = 8U * len - c->orderBits;
+        if (shift != 0U && shift < 8U && len > 0U) {
+            word32 i;
+            for (i = len - 1U; i > 0U; i--)
+                e[i] = (byte)((e[i] >> shift) | (e[i - 1U] << (8U - shift)));
+            e[0] = (byte)(e[0] >> shift);
         }
     }
-
-    if (err == 0)
-        key->type = ECC_PRIVATEKEY;
-    else
-        key->type = ECC_PUBLICKEY;
-
-    return err;
+    wolfSSL_TI_PkaBytesToBigInt(e, len, c->words, out);
+    ForceZero(e, sizeof(e));
 }
 
-/* ------------------------------------------------------------------------ */
-/* wc_ecc_sign_hash_ex                                                      */
-/* ------------------------------------------------------------------------ */
-int wc_ecc_sign_hash_ex(const byte* in, word32 inlen, WC_RNG* rng,
-                        ecc_key* key, mp_int* r, mp_int* s)
+/* Strip leading zero bytes of in, then left-pad into out[outLen].
+ * Returns BUFFER_E if the value does not fit. */
+static int tiEccNormalize(const byte* in, word32 inLen, byte* out,
+                          word32 outLen)
 {
-#ifndef WC_ALLOW_ECC_ZERO_HASH
-    byte hashIsZero = 0;
-    word32 zIdx;
-#endif
-    int err = 0;
-    AsymCrypt_Handle h;
-    struct AsymCrypt_ECPrimeCurveP cp;
-    ECDSA_primeCurve raw;
-    uint32_t privBig[ECDSA_MAX_LENGTH];
-    uint32_t hBig[ECDSA_MAX_LENGTH];
-    uint32_t kBig[ECDSA_MAX_LENGTH];
-    struct AsymCrypt_ECDSASig sig;
-    AsymCrypt_Return_t st = ASYM_CRYPT_RETURN_FAILURE;
-    byte reduced[ECC_MAXSIZE];
-    byte kBytes[ECC_MAXSIZE];
-    word32 hlen;
-    word32 orderBytes;
-    word32 orderBitlen;
-    int retries;
-
-    if (in == NULL || r == NULL || s == NULL || key == NULL || rng == NULL)
-        return ECC_BAD_ARG_E;
-    if ((inlen > WC_MAX_DIGEST_SIZE) || (inlen < WC_MIN_DIGEST_SIZE))
-        return BAD_LENGTH_E;
-
-#ifndef WC_ALLOW_ECC_ZERO_HASH
-    for (zIdx = 0; zIdx < inlen; zIdx++)
-        hashIsZero |= in[zIdx];
-    if (hashIsZero == 0)
-        return ECC_BAD_ARG_E;
-#endif
-
-    if (key->type != ECC_PRIVATEKEY || key->dp == NULL)
-        return ECC_BAD_ARG_E;
-    if (mp_iszero(key->k))
-        return ECC_BAD_ARG_E;
-
-    h = wolfSSL_TI_getAsymCryptHandle();
-    if (h == NULL)
-        return WC_HW_E;
-
-    err = tiEccGetCurve(key->dp->id, &cp, &raw);
-    if (err != 0)
-        return err;
-
-    orderBitlen = raw.orderBitlen;
-    orderBytes  = (word32)key->dp->size;
-
-    /* digest reduced to the order bit length */
-    hlen = tiEccReduceHash(in, inlen, orderBitlen, reduced);
-    tiEccBytesToBigInt(reduced, hlen, hBig);
-
-    /* private key as bigint */
-    err = tiEccMpToBigInt(key->k, orderBytes, privBig);
-    if (err != 0)
-        return err;
-
-    /* random k (retry on the astronomically unlikely k mod n == 0) */
-    for (retries = 0; retries < 8; retries++) {
-        if (wc_RNG_GenerateBlock(rng, kBytes, orderBytes) != 0)
-            return RNG_FAILURE_E;
-        if ((8u * orderBytes) > orderBitlen)
-            kBytes[orderBytes - 1u] &= (byte)(0xFFu >> (8u * orderBytes - orderBitlen));
-        tiEccBytesToBigInt(kBytes, orderBytes, kBig);
-
-        wolfSSL_TI_lockCCM();
-        st = AsymCrypt_ECDSASign(h, &cp, privBig, kBig, hBig, &sig,
-                                 (uint32_t)raw.curveType);
-        wolfSSL_TI_unlockCCM();
-        if (st == ASYM_CRYPT_RETURN_SUCCESS)
-            break;
+    while (inLen > 0U && in[0] == 0U) {
+        in++;
+        inLen--;
     }
-    if (st != ASYM_CRYPT_RETURN_SUCCESS)
-        return WC_HW_E;
-
-    err = tiEccBigIntToMp(sig.r, orderBytes, r);
-    if (err != 0)
-        return err;
-    err = tiEccBigIntToMp(sig.s, orderBytes, s);
-    if (err != 0)
-        return err;
-
+    if (inLen > outLen)
+        return BUFFER_E;
+    XMEMSET(out, 0, outLen);
+    XMEMCPY(out + (outLen - inLen), in, inLen);
     return 0;
 }
 
-/* ------------------------------------------------------------------------ */
-/* wc_ecc_sign_hash                                                         */
-/* ------------------------------------------------------------------------ */
-int wc_ecc_sign_hash(const byte* in, word32 inlen, byte* out, word32* outlen,
+static int tiEccIsZero(const byte* buf, word32 len)
+{
+    word32 i;
+    byte acc = 0;
+
+    for (i = 0; i < len; i++)
+        acc |= buf[i];
+    return acc == 0;
+}
+
+/* ---- sign ---- */
+
+#ifdef HAVE_ECC_SIGN
+static int tiEccSign(const byte* in, word32 inLen, byte* out, word32* outLen,
                      WC_RNG* rng, ecc_key* key)
 {
-    int err;
-    mp_int r;
-    mp_int s;
-
-    if (in == NULL || out == NULL || outlen == NULL || key == NULL)
-        return ECC_BAD_ARG_E;
-    if ((inlen > WC_MAX_DIGEST_SIZE) ||
-        (inlen < WC_MIN_DIGEST_SIZE_FOR_SIGN))
-        return BAD_LENGTH_E;
-    if (rng == NULL)
-        return ECC_BAD_ARG_E;
-
-#ifdef WOLF_CRYPTO_CB
-    #ifndef WOLF_CRYPTO_CB_FIND
-    if (key->devId != INVALID_DEVID)
-    #endif
-    {
-        err = wc_CryptoCb_EccSign(in, inlen, out, outlen, rng, key);
-        if (err != WC_NO_ERR_TRACE(CRYPTOCB_UNAVAILABLE))
-            return err;
-        /* fall-through when unavailable and use the PKA */
-    }
-#endif
-#ifdef WOLF_CRYPTO_CB_ONLY_ECC
-    return NO_VALID_DEVID;
-#endif
-
-    if (key->dp == NULL)
-        return ECC_BAD_ARG_E;
-
-    mp_init(&r);
-    mp_init(&s);
-
-    err = wc_ecc_sign_hash_ex(in, inlen, rng, key, &r, &s);
-    if (err < 0) {
-        mp_clear(&r);
-        mp_clear(&s);
-        return err;
-    }
-
-#ifndef NO_ASN
-    err = StoreECC_DSA_Sig(out, outlen, &r, &s);
-#else
-    {
-        word32 keySz = (word32)key->dp->size;
-        if (*outlen < keySz * 2u)
-            err = BUFFER_E;
-        else {
-            *outlen = keySz * 2u;
-            err = mp_to_unsigned_bin_len(&r, out, (int)keySz);
-            if (err == 0)
-                err = mp_to_unsigned_bin_len(&s, out + keySz, (int)keySz);
-        }
-    }
-#endif
-
-    mp_clear(&r);
-    mp_clear(&s);
-    return err;
-}
-
-/* ------------------------------------------------------------------------ */
-/* wc_ecc_verify_hash_ex                                                    */
-/* ------------------------------------------------------------------------ */
-int wc_ecc_verify_hash_ex(mp_int* r, mp_int* s, const byte* hash,
-                          word32 hashlen, int* res, ecc_key* key)
-{
-    int err = 0;
-    AsymCrypt_Handle h;
-    struct AsymCrypt_ECPrimeCurveP cp;
-    ECDSA_primeCurve raw;
-    uint32_t rBig[ECDSA_MAX_LENGTH];
-    uint32_t sBig[ECDSA_MAX_LENGTH];
-    uint32_t hBig[ECDSA_MAX_LENGTH];
-    struct AsymCrypt_ECPoint pub;
+    TiEccCurve c;
+    uint32_t privBn[TI_ECC_BN_WORDS];
+    uint32_t kBn[TI_ECC_BN_WORDS];
+    uint32_t hBn[TI_ECC_BN_WORDS];
     struct AsymCrypt_ECDSASig sig;
+    byte rB[TI_ECC_MAX_BYTES];
+    byte sB[TI_ECC_MAX_BYTES];
+    mp_int kMp;                 /* full size: wc_ecc_gen_k reads size+8 bytes */
+    mp_int orderMp;
+    mp_int* priv;
+    AsymCrypt_Handle h = NULL;
+    int ret;
+    int i;
+    int mpInit = 0;
+    int sigOk = 0;
+
+    if (in == NULL || out == NULL || outLen == NULL || key == NULL ||
+            rng == NULL)
+        return WC_NO_ERR_TRACE(CRYPTOCB_UNAVAILABLE);
+    if (key->type != ECC_PRIVATEKEY && key->type != ECC_PRIVATEKEY_ONLY)
+        return WC_NO_ERR_TRACE(CRYPTOCB_UNAVAILABLE);
+
+    /* Deterministic and preset-k signing stay in software. */
+#if defined(WOLFSSL_ECDSA_DETERMINISTIC_K) || \
+    defined(WOLFSSL_ECDSA_DETERMINISTIC_K_VARIANT)
+    if (key->deterministic)
+        return WC_NO_ERR_TRACE(CRYPTOCB_UNAVAILABLE);
+#endif
+#if defined(WOLFSSL_ECDSA_SET_K) || defined(WOLFSSL_ECDSA_SET_K_ONE_LOOP) || \
+    defined(WOLFSSL_ECDSA_DETERMINISTIC_K) || \
+    defined(WOLFSSL_ECDSA_DETERMINISTIC_K_VARIANT)
+    #ifndef WOLFSSL_NO_MALLOC
+    if (key->sign_k != NULL)
+    #else
+    if (key->sign_k_set)
+    #endif
+        return WC_NO_ERR_TRACE(CRYPTOCB_UNAVAILABLE);
+#endif
+#ifndef WC_ALLOW_ECC_ZERO_HASH
+    /* software rejects an all-zero digest; let it produce the error */
+    if (tiEccIsZero(in, inLen))
+        return WC_NO_ERR_TRACE(CRYPTOCB_UNAVAILABLE);
+#endif
+
+    if (tiEccLoadCurve(key, &c) != 0)
+        return WC_NO_ERR_TRACE(CRYPTOCB_UNAVAILABLE);
+    priv = wc_ecc_key_get_priv(key);
+    if (priv == NULL || mp_iszero(priv) == MP_YES)
+        return WC_NO_ERR_TRACE(CRYPTOCB_UNAVAILABLE);
+
+    XMEMSET(&sig, 0, sizeof(sig));
+    XMEMSET(privBn, 0, sizeof(privBn));
+    XMEMSET(kBn, 0, sizeof(kBn));
+
+    /* All mp / RNG work happens outside the TI lock (D6). */
+    ret = mp_init_multi(&kMp, &orderMp, NULL, NULL, NULL, NULL);
+    if (ret != MP_OKAY)
+        return ret;
+    mpInit = 1;
+
+    ret = wolfSSL_TI_PkaBigIntToMp(c.cp.order, &orderMp);
+    if (ret == 0 &&
+            wolfSSL_TI_PkaMpToBigInt(priv, c.words, privBn,
+                                     TI_ECC_BN_WORDS) != 0)
+        ret = WC_NO_ERR_TRACE(CRYPTOCB_UNAVAILABLE); /* priv larger than field */
+    if (ret == 0)
+        tiEccHashToBigInt(in, inLen, &c, hBn);
+    if (ret == 0) {
+        h = (AsymCrypt_Handle)wolfSSL_TI_getAsymCryptHandle();
+        if (h == NULL)
+            ret = WC_HW_E;
+    }
+
+    for (i = 0; ret == 0 && i < WOLFSSL_TI_ECC_SIGN_RETRIES; i++) {
+        AsymCrypt_Return_t st;
+
+        /* k in [1, n-1], outside the lock */
+        ret = wc_ecc_gen_k(rng, (int)c.bytes, &kMp, &orderMp);
+        if (ret == 0)
+            ret = wolfSSL_TI_PkaMpToBigInt(&kMp, c.words, kBn,
+                                           TI_ECC_BN_WORDS);
+        if (ret != 0)
+            break;                      /* RNG / mp error: no retry */
+
+        wolfSSL_TI_lockCCM();
+        st = AsymCrypt_ECDSASign(h, &c.cp, privBn, kBn, hBn, &sig,
+                                 c.curveType);
+        wolfSSL_TI_unlockCCM();
+        ForceZero(kBn, sizeof(kBn));
+
+        if (st == ASYM_CRYPT_RETURN_SUCCESS &&
+                !wolfSSL_TI_PkaBigIntIsZero(sig.r) &&
+                !wolfSSL_TI_PkaBigIntIsZero(sig.s)) {
+            sigOk = 1;
+            break;
+        }
+        ret = WC_HW_E;
+        if (i + 1 < WOLFSSL_TI_ECC_SIGN_RETRIES)
+            ret = 0;                    /* retry with a fresh k */
+    }
+    if (ret == 0 && !sigOk)
+        ret = WC_HW_E;                  /* no attempt succeeded */
+
+    ForceZero(privBn, sizeof(privBn));
+    ForceZero(kBn, sizeof(kBn));
+    if (mpInit) {
+        mp_forcezero(&kMp);
+        mp_clear(&kMp);
+        mp_clear(&orderMp);
+    }
+
+    if (ret == 0)
+        ret = wolfSSL_TI_PkaBigIntToBytes(sig.r, rB, c.bytes);
+    if (ret == 0)
+        ret = wolfSSL_TI_PkaBigIntToBytes(sig.s, sB, c.bytes);
+    if (ret == BUFFER_E)
+        ret = WC_HW_E;                  /* result wider than the curve */
+    if (ret == 0) {
+        /* DER; BUFFER_E if *outLen is too small, like software */
+        ret = wc_ecc_rs_raw_to_sig(rB, c.bytes, sB, c.bytes, out, outLen);
+    }
+
+    ForceZero(&sig, sizeof(sig));
+    ForceZero(hBn, sizeof(hBn));
+    ForceZero(rB, sizeof(rB));
+    ForceZero(sB, sizeof(sB));
+    return ret;
+}
+#endif /* HAVE_ECC_SIGN */
+
+/* ---- verify ---- */
+
+#ifdef HAVE_ECC_VERIFY
+static int tiEccVerify(const byte* sigDer, word32 sigLen, const byte* hash,
+                       word32 hashLen, int* res, ecc_key* key)
+{
+    TiEccCurve c;
+    byte rB[TI_ECC_MAX_BYTES + 1U];
+    byte sB[TI_ECC_MAX_BYTES + 1U];
+    byte ordB[TI_ECC_MAX_BYTES];
+    byte rP[TI_ECC_MAX_BYTES];
+    byte sP[TI_ECC_MAX_BYTES];
+    word32 rLen = (word32)sizeof(rB);
+    word32 sLen = (word32)sizeof(sB);
+    struct AsymCrypt_ECPoint pub;
+    struct AsymCrypt_ECDSASig dsig;
+    uint32_t hBn[TI_ECC_BN_WORDS];
+    AsymCrypt_Handle h;
     AsymCrypt_Return_t st;
-    byte reduced[ECC_MAXSIZE];
-    word32 hlen;
-    word32 orderBytes;
-    word32 orderBitlen;
 
-    if (r == NULL || s == NULL || hash == NULL || res == NULL || key == NULL)
-        return ECC_BAD_ARG_E;
-    if ((hashlen > WC_MAX_DIGEST_SIZE) ||
-        (hashlen < WC_MIN_DIGEST_SIZE_FOR_VERIFY))
-        return BAD_LENGTH_E;
+    if (sigDer == NULL || hash == NULL || res == NULL || key == NULL)
+        return WC_NO_ERR_TRACE(CRYPTOCB_UNAVAILABLE);
+    /* software derives the public key for private-only keys */
+    if (key->type == ECC_PRIVATEKEY_ONLY)
+        return WC_NO_ERR_TRACE(CRYPTOCB_UNAVAILABLE);
+    if (mp_iszero(key->pubkey.x) == MP_YES ||
+            mp_iszero(key->pubkey.y) == MP_YES ||
+            mp_isone(key->pubkey.z) != MP_YES)
+        return WC_NO_ERR_TRACE(CRYPTOCB_UNAVAILABLE);   /* need affine pub */
+    if (tiEccLoadCurve(key, &c) != 0)
+        return WC_NO_ERR_TRACE(CRYPTOCB_UNAVAILABLE);
 
-    if (key->dp == NULL)
-        return ECC_BAD_ARG_E;
+    if (wc_ecc_sig_to_rs(sigDer, sigLen, rB, &rLen, sB, &sLen) != 0)
+        return WC_NO_ERR_TRACE(CRYPTOCB_UNAVAILABLE);   /* bad DER: SW errors */
+    if (tiEccNormalize(rB, rLen, rP, c.bytes) != 0 ||
+            tiEccNormalize(sB, sLen, sP, c.bytes) != 0)
+        return WC_NO_ERR_TRACE(CRYPTOCB_UNAVAILABLE);
+    if (wolfSSL_TI_PkaBigIntToBytes(c.cp.order, ordB, c.bytes) != 0)
+        return WC_NO_ERR_TRACE(CRYPTOCB_UNAVAILABLE);
 
-    *res = 0;
+    /* The driver now rejects r == 0 or s == 0 itself, but r,s >= n is still
+     * not checked: range-check 1 <= r,s < n here and let software decide the
+     * out-of-range cases. */
+    if (tiEccIsZero(rP, c.bytes) || tiEccIsZero(sP, c.bytes) ||
+            XMEMCMP(rP, ordB, c.bytes) >= 0 ||
+            XMEMCMP(sP, ordB, c.bytes) >= 0)
+        return WC_NO_ERR_TRACE(CRYPTOCB_UNAVAILABLE);
 
-    h = wolfSSL_TI_getAsymCryptHandle();
+    XMEMSET(&pub, 0, sizeof(pub));
+    XMEMSET(&dsig, 0, sizeof(dsig));
+    if (wolfSSL_TI_PkaMpToBigInt(key->pubkey.x, c.words, pub.x,
+                                 TI_ECC_BN_WORDS) != 0 ||
+            wolfSSL_TI_PkaMpToBigInt(key->pubkey.y, c.words, pub.y,
+                                     TI_ECC_BN_WORDS) != 0)
+        return WC_NO_ERR_TRACE(CRYPTOCB_UNAVAILABLE);   /* wider than field */
+    /* coordinates must be reduced mod p */
+    if (wolfSSL_TI_PkaBigIntCmp(pub.x, c.cp.prime) >= 0 ||
+            wolfSSL_TI_PkaBigIntCmp(pub.y, c.cp.prime) >= 0)
+        return WC_NO_ERR_TRACE(CRYPTOCB_UNAVAILABLE);
+
+    wolfSSL_TI_PkaBytesToBigInt(rP, c.bytes, c.words, dsig.r);
+    wolfSSL_TI_PkaBytesToBigInt(sP, c.bytes, c.words, dsig.s);
+    tiEccHashToBigInt(hash, hashLen, &c, hBn);
+
+    h = (AsymCrypt_Handle)wolfSSL_TI_getAsymCryptHandle();
     if (h == NULL)
         return WC_HW_E;
 
-    err = tiEccGetCurve(key->dp->id, &cp, &raw);
-    if (err != 0)
-        return err;
-
-    orderBitlen = raw.orderBitlen;
-    orderBytes  = (word32)key->dp->size;
-
-    hlen = tiEccReduceHash(hash, hashlen, orderBitlen, reduced);
-    tiEccBytesToBigInt(reduced, hlen, hBig);
-
-    err = tiEccMpToBigInt(r, orderBytes, rBig);
-    if (err != 0)
-        return err;
-    err = tiEccMpToBigInt(s, orderBytes, sBig);
-    if (err != 0)
-        return err;
-
-    XMEMCPY(sig.r, rBig, sizeof(sig.r));
-    XMEMCPY(sig.s, sBig, sizeof(sig.s));
-
-    err = tiEccMpToBigInt(key->pubkey.x, orderBytes, pub.x);
-    if (err != 0)
-        return err;
-    err = tiEccMpToBigInt(key->pubkey.y, orderBytes, pub.y);
-    if (err != 0)
-        return err;
-
+    *res = 0;
     wolfSSL_TI_lockCCM();
-    st = AsymCrypt_ECDSAVerify(h, &cp, &pub, &sig, hBig,
-                               (uint32_t)raw.curveType);
+    st = AsymCrypt_ECDSAVerify(h, &c.cp, &pub, &dsig, hBn, c.curveType);
     wolfSSL_TI_unlockCCM();
-
-    if (st == ASYM_CRYPT_RETURN_SUCCESS)
-        *res = 1;
-    else if (st != ASYM_CRYPT_RETURN_FAILURE)
-        return WC_HW_E;
-
+    /* All driver preconditions were checked above, so FAILURE means the
+     * signature is invalid. */
+    *res = (st == ASYM_CRYPT_RETURN_SUCCESS) ? 1 : 0;
     return 0;
 }
+#endif /* HAVE_ECC_VERIFY */
 
-/* ------------------------------------------------------------------------ */
-/* wc_ecc_verify_hash                                                       */
-/* ------------------------------------------------------------------------ */
-int wc_ecc_verify_hash(const byte* sig, word32 siglen, const byte* hash,
-                       word32 hashlen, int* res, ecc_key* key)
+/* ---- point multiply helpers (ECDH / keygen / make-pub) ---- */
+
+/* Scalar must satisfy 1 < d < n (the PKA needs 1 < k and TIFS checks neither
+ * bound). `d` is a TI bigint of c->words words. 1 = ok. */
+static int tiEccScalarOk(const uint32_t* dBn, const TiEccCurve* c)
 {
-    int err = 0;
-    mp_int r;
-    mp_int s;
+    static const uint32_t one[2] = { 1U, 1U };
 
-    if (sig == NULL || hash == NULL || res == NULL || key == NULL)
-        return ECC_BAD_ARG_E;
-    if ((hashlen > WC_MAX_DIGEST_SIZE) ||
-        (hashlen < WC_MIN_DIGEST_SIZE_FOR_VERIFY))
-        return BAD_LENGTH_E;
-
-#ifdef WOLF_CRYPTO_CB
-    #ifndef WOLF_CRYPTO_CB_FIND
-    if (key->devId != INVALID_DEVID)
-    #endif
-    {
-        err = wc_CryptoCb_EccVerify(sig, siglen, hash, hashlen, res, key);
-        if (err != WC_NO_ERR_TRACE(CRYPTOCB_UNAVAILABLE))
-            return err;
-        /* fall-through when unavailable and use the PKA */
-    }
-#endif
-#ifdef WOLF_CRYPTO_CB_ONLY_ECC
-    return NO_VALID_DEVID;
-#endif
-
-    if (key->dp == NULL)
-        return ECC_BAD_ARG_E;
-
-    *res = 0;
-
-#ifndef NO_ASN
-    /* DecodeECC_DSA_Sig() calls mp_init() on r and s. */
-    err = DecodeECC_DSA_Sig(sig, siglen, &r, &s);
-    if (err < 0) {
-        mp_clear(&r);
-        mp_clear(&s);
-        return err;
-    }
-#else
-    {
-        word32 keySz = (word32)key->dp->size;
-        if (siglen != keySz * 2u) {
-            return ECC_BAD_ARG_E;
-        }
-        mp_init(&r);
-        mp_init(&s);
-        mp_read_unsigned_bin(&r, sig, (int)keySz);
-        mp_read_unsigned_bin(&s, sig + keySz, (int)keySz);
-    }
-#endif
-
-    err = wc_ecc_verify_hash_ex(&r, &s, hash, hashlen, res, key);
-
-    mp_clear(&r);
-    mp_clear(&s);
-    return err;
+    if (wolfSSL_TI_PkaBigIntIsZero(dBn))
+        return 0;
+    if (wolfSSL_TI_PkaBigIntCmp(dBn, one) == 0)
+        return 0;
+    return wolfSSL_TI_PkaBigIntCmp(dBn, c->cp.order) < 0;
 }
 
 #ifdef HAVE_ECC_DHE
-/* ------------------------------------------------------------------------ */
-/* wc_ecc_shared_secret_ex                                                  */
-/* ------------------------------------------------------------------------ */
-int wc_ecc_shared_secret_ex(ecc_key* private_key, ecc_point* point,
-                            byte* out, word32* outlen)
+/* ---- ECDH ---- */
+
+static int tiEccEcdh(ecc_key* privKey, ecc_key* pubKey, byte* out,
+                     word32* outLen)
 {
-    int err = 0;
-    AsymCrypt_Handle h;
-    struct AsymCrypt_ECPrimeCurveP cp;
-    ECDSA_primeCurve raw;
-    uint32_t privBig[ECDSA_MAX_LENGTH];
+    TiEccCurve c;
+    uint32_t privBn[TI_ECC_BN_WORDS];
     struct AsymCrypt_ECPoint pub;
-    struct AsymCrypt_ECPoint secret;
+    struct AsymCrypt_ECPoint sec;
+    byte buf[TI_ECC_MAX_BYTES];
+    mp_int* d;
+    AsymCrypt_Handle h;
     AsymCrypt_Return_t st;
-    word32 orderBytes;
+    int ret;
 
-    if (private_key == NULL || point == NULL || out == NULL ||
-        outlen == NULL)
-        return BAD_FUNC_ARG;
+    if (privKey == NULL || pubKey == NULL || out == NULL || outLen == NULL)
+        return WC_NO_ERR_TRACE(CRYPTOCB_UNAVAILABLE);
 
-    if (private_key->type != ECC_PRIVATEKEY &&
-        private_key->type != ECC_PRIVATEKEY_ONLY)
-        return ECC_BAD_ARG_E;
+    /* what wc_ecc_shared_secret() checks after the callback */
+    if (privKey->type != ECC_PRIVATEKEY &&
+            privKey->type != ECC_PRIVATEKEY_ONLY)
+        return WC_NO_ERR_TRACE(CRYPTOCB_UNAVAILABLE);
+    if (wc_ecc_is_valid_idx(privKey->idx) == 0 || privKey->dp == NULL ||
+            wc_ecc_is_valid_idx(pubKey->idx) == 0 || pubKey->dp == NULL ||
+            privKey->dp->id != pubKey->dp->id)
+        return WC_NO_ERR_TRACE(CRYPTOCB_UNAVAILABLE);
+    /* cofactor multiplication stays in software */
+    if (privKey->flags & WC_ECC_FLAG_COFACTOR)
+        return WC_NO_ERR_TRACE(CRYPTOCB_UNAVAILABLE);
 
-    if (private_key->dp == NULL)
-        return ECC_BAD_ARG_E;
+    if (tiEccLoadCurve(privKey, &c) != 0)
+        return WC_NO_ERR_TRACE(CRYPTOCB_UNAVAILABLE);
+    if (*outLen < c.bytes)
+        return BUFFER_E;                /* same as software */
 
-    orderBytes = (word32)private_key->dp->size;
-    if (*outlen < orderBytes)
-        return BUFFER_E;
+    /* peer point: affine, coordinates reduced mod p, and ON THE CURVE (the
+     * driver does not check; invalid-curve attacks) */
+    if (mp_isone(pubKey->pubkey.z) != MP_YES)
+        return WC_NO_ERR_TRACE(CRYPTOCB_UNAVAILABLE);
 
-    h = wolfSSL_TI_getAsymCryptHandle();
-    if (h == NULL)
+    XMEMSET(&pub, 0, sizeof(pub));
+    XMEMSET(&sec, 0, sizeof(sec));
+    XMEMSET(privBn, 0, sizeof(privBn));
+    if (wolfSSL_TI_PkaMpToBigInt(pubKey->pubkey.x, c.words, pub.x,
+                                 TI_ECC_BN_WORDS) != 0 ||
+            wolfSSL_TI_PkaMpToBigInt(pubKey->pubkey.y, c.words, pub.y,
+                                     TI_ECC_BN_WORDS) != 0 ||
+            wolfSSL_TI_PkaBigIntCmp(pub.x, c.cp.prime) >= 0 ||
+            wolfSSL_TI_PkaBigIntCmp(pub.y, c.cp.prime) >= 0)
+        return WC_NO_ERR_TRACE(CRYPTOCB_UNAVAILABLE);
+    if (wc_ecc_point_is_on_curve(&pubKey->pubkey,
+            wc_ecc_get_curve_idx(privKey->dp->id)) != MP_OKAY)
+        return WC_NO_ERR_TRACE(CRYPTOCB_UNAVAILABLE);   /* SW reports it */
+
+    /* private scalar (honours WOLFSSL_ECC_BLIND_K), 1 < d < n */
+    d = wc_ecc_key_get_priv(privKey);
+    if (d == NULL || mp_iszero(d) == MP_YES || mp_isneg(d) == MP_YES)
+        return WC_NO_ERR_TRACE(CRYPTOCB_UNAVAILABLE);
+    if (wolfSSL_TI_PkaMpToBigInt(d, c.words, privBn, TI_ECC_BN_WORDS) != 0 ||
+            !tiEccScalarOk(privBn, &c)) {
+        ForceZero(privBn, sizeof(privBn));
+        return WC_NO_ERR_TRACE(CRYPTOCB_UNAVAILABLE);
+    }
+
+    h = (AsymCrypt_Handle)wolfSSL_TI_getAsymCryptHandle();
+    if (h == NULL) {
+        ForceZero(privBn, sizeof(privBn));
         return WC_HW_E;
-
-    err = tiEccGetCurve(private_key->dp->id, &cp, &raw);
-    if (err != 0)
-        return err;
-
-    err = tiEccMpToBigInt(private_key->k, orderBytes, privBig);
-    if (err != 0)
-        return err;
-    err = tiEccMpToBigInt(point->x, orderBytes, pub.x);
-    if (err != 0)
-        return err;
-    err = tiEccMpToBigInt(point->y, orderBytes, pub.y);
-    if (err != 0)
-        return err;
+    }
 
     wolfSSL_TI_lockCCM();
-    st = AsymCrypt_EcdhGenSharedSecret(h, &cp, privBig, &pub, &secret,
-                                       (uint32_t)raw.curveType);
+    st = AsymCrypt_EcdhGenSharedSecret(h, &c.cp, privBn, &pub, &sec,
+                                       c.curveType);
     wolfSSL_TI_unlockCCM();
-    if (st != ASYM_CRYPT_RETURN_SUCCESS)
-        return WC_HW_E;
 
-    tiEccBigIntToBytes(secret.x, orderBytes, out);
-    *outlen = orderBytes;
+    ret = WC_HW_E;
+    if (st == ASYM_CRYPT_RETURN_SUCCESS)
+        ret = wolfSSL_TI_PkaBigIntToBytes(sec.x, buf, c.bytes);
+    if (ret == BUFFER_E)
+        ret = WC_HW_E;                  /* wider than the curve */
+    if (ret == 0 && tiEccIsZero(buf, c.bytes))
+        ret = WC_HW_E;                  /* x == 0: not a valid result */
+    if (ret == 0) {
+        XMEMCPY(out, buf, c.bytes);
+        *outLen = c.bytes;
+    }
 
-    return 0;
+    ForceZero(privBn, sizeof(privBn));
+    ForceZero(&sec, sizeof(sec));
+    ForceZero(buf, sizeof(buf));
+    return ret;
 }
 
-/* ------------------------------------------------------------------------ */
-/* wc_ecc_shared_secret                                                     */
-/* ------------------------------------------------------------------------ */
-int wc_ecc_shared_secret(ecc_key* private_key, ecc_key* public_key, byte* out,
-                         word32* outlen)
+/* ---- key generation ---- */
+
+static int tiEccMakeKey(WC_RNG* rng, ecc_key* key)
 {
-    int err = 0;
+    TiEccCurve c;
+    uint32_t dBn[TI_ECC_BN_WORDS];
+    struct AsymCrypt_ECPoint pub;
+    mp_int dMp;                 /* full size: wc_ecc_gen_k reads size+8 bytes */
+    mp_int orderMp;
+    AsymCrypt_Handle h = NULL;
+    AsymCrypt_Return_t st = ASYM_CRYPT_RETURN_FAILURE;
+    int ret;
+    int i;
+    int ok = 0;
 
-    (void)err;
+    if (key == NULL || rng == NULL)
+        return WC_NO_ERR_TRACE(CRYPTOCB_UNAVAILABLE);
+    /* key->dp is valid (wc_ecc_set_curve ran); eckg.size / curveId may be 0 /
+     * ECC_CURVE_DEF, so never use them. */
+    if (tiEccLoadCurve(key, &c) != 0)
+        return WC_NO_ERR_TRACE(CRYPTOCB_UNAVAILABLE);
 
-    if (private_key == NULL || public_key == NULL || out == NULL ||
-        outlen == NULL)
-        return BAD_FUNC_ARG;
+    XMEMSET(&pub, 0, sizeof(pub));
+    XMEMSET(dBn, 0, sizeof(dBn));
 
-#ifdef WOLF_CRYPTO_CB
-    #ifndef WOLF_CRYPTO_CB_FIND
-    if (private_key->devId != INVALID_DEVID)
-    #endif
-    {
-        err = wc_CryptoCb_Ecdh(private_key, public_key, out, outlen);
-        if (err != WC_NO_ERR_TRACE(CRYPTOCB_UNAVAILABLE))
-            return err;
-        /* fall-through when unavailable and use the PKA */
+    ret = mp_init_multi(&dMp, &orderMp, NULL, NULL, NULL, NULL);
+    if (ret != MP_OKAY)
+        return ret;
+
+    ret = wolfSSL_TI_PkaBigIntToMp(c.cp.order, &orderMp);
+    if (ret == 0) {
+        h = (AsymCrypt_Handle)wolfSSL_TI_getAsymCryptHandle();
+        if (h == NULL)
+            ret = WC_HW_E;
     }
+
+    /* d in [1, n-1] from wolfSSL's RNG, outside the lock. d == 1 is
+     * redrawn (the PKA needs 1 < k). */
+    for (i = 0; ret == 0 && i < 4; i++) {
+        ret = wc_ecc_gen_k(rng, (int)c.bytes, &dMp, &orderMp);
+        if (ret == 0)
+            ret = wolfSSL_TI_PkaMpToBigInt(&dMp, c.words, dBn,
+                                           TI_ECC_BN_WORDS);
+        if (ret == 0 && tiEccScalarOk(dBn, &c)) {
+            ok = 1;
+            break;
+        }
+    }
+    if (ret == 0 && !ok)
+        ret = WC_HW_E;
+
+    if (ret == 0) {
+        wolfSSL_TI_lockCCM();
+        st = AsymCrypt_ECDSAKeyGenPublic(h, &c.cp, &pub, dBn, c.curveType);
+        wolfSSL_TI_unlockCCM();
+        if (st != ASYM_CRYPT_RETURN_SUCCESS ||
+                (wolfSSL_TI_PkaBigIntIsZero(pub.x) &&
+                 wolfSSL_TI_PkaBigIntIsZero(pub.y)))
+            ret = WC_HW_E;
+    }
+
+    /* Fill the key exactly like the software path (no import APIs: they run
+     * a software wc_ecc_check_key). */
+    if (ret == 0)
+        ret = mp_copy(&dMp, key->k);
+    if (ret == 0)
+        ret = wolfSSL_TI_PkaBigIntToMp(pub.x, key->pubkey.x);
+    if (ret == 0)
+        ret = wolfSSL_TI_PkaBigIntToMp(pub.y, key->pubkey.y);
+    if (ret == 0)
+        ret = mp_set(key->pubkey.z, 1);
+    /* Sanity check against a faulty result: Q must be on the curve. */
+    if (ret == 0 && wc_ecc_point_is_on_curve(&key->pubkey,
+            wc_ecc_get_curve_idx(key->dp->id)) != MP_OKAY)
+        ret = WC_HW_E;
+#ifdef HAVE_WOLF_BIGINT
+    /* the callback returns before _ecc_make_key_ex()'s own post steps */
+    if (ret == 0)
+        ret = wc_mp_to_bigint(key->k, &key->k->raw);
+    if (ret == 0)
+        ret = wc_mp_to_bigint(key->pubkey.x, &key->pubkey.x->raw);
+    if (ret == 0)
+        ret = wc_mp_to_bigint(key->pubkey.y, &key->pubkey.y->raw);
+    if (ret == 0)
+        ret = wc_mp_to_bigint(key->pubkey.z, &key->pubkey.z->raw);
 #endif
-#ifdef WOLF_CRYPTO_CB_ONLY_ECC
-    return NO_VALID_DEVID;
+#ifdef WOLFSSL_ECC_BLIND_K
+    /* store k xor kb (macro 0 without WOLFSSL_ECC_BLIND_K) */
+    if (ret == 0)
+        ret = ecc_blind_k_rng(key, rng);
 #endif
 
-    if (private_key->type != ECC_PRIVATEKEY &&
-        private_key->type != ECC_PRIVATEKEY_ONLY)
-        return ECC_BAD_ARG_E;
+    if (ret == 0) {
+        key->type = ECC_PRIVATEKEY;
+    }
+    else {
+        mp_forcezero(key->k);
+    }
 
-    if (private_key->dp == NULL || public_key->dp == NULL)
-        return ECC_BAD_ARG_E;
-
-    if (private_key->dp->id != public_key->dp->id)
-        return ECC_BAD_ARG_E;
-
-    err = wc_ecc_shared_secret_ex(private_key, &public_key->pubkey, out,
-                                  outlen);
-    return err;
+    ForceZero(dBn, sizeof(dBn));
+    mp_forcezero(&dMp);
+    mp_clear(&dMp);
+    mp_clear(&orderMp);
+    return ret;
 }
 #endif /* HAVE_ECC_DHE */
+
+/* ---- public key derivation ---- */
+
+static int tiEccMakePub(ecc_key* key, byte* pubOut, word32* pubOutSz)
+{
+    TiEccCurve c;
+    uint32_t dBn[TI_ECC_BN_WORDS];
+    struct AsymCrypt_ECPoint pub;
+    mp_int* d;
+    AsymCrypt_Handle h;
+    AsymCrypt_Return_t st;
+    word32 ptSz;
+    int ret;
+
+    if (key == NULL || pubOut == NULL || pubOutSz == NULL)
+        return WC_NO_ERR_TRACE(CRYPTOCB_UNAVAILABLE);
+    if (tiEccLoadCurve(key, &c) != 0)
+        return WC_NO_ERR_TRACE(CRYPTOCB_UNAVAILABLE);
+
+    ptSz = 1U + 2U * c.bytes;
+    if (*pubOutSz < ptSz)
+        return WC_NO_ERR_TRACE(CRYPTOCB_UNAVAILABLE);
+
+    /* 1 < d < n; software reports d == 0 / d >= n (ECC_PRIV_KEY_E) and
+     * handles d == 1 */
+    d = wc_ecc_key_get_priv(key);
+    if (d == NULL || mp_iszero(d) == MP_YES || mp_isneg(d) == MP_YES)
+        return WC_NO_ERR_TRACE(CRYPTOCB_UNAVAILABLE);
+
+    XMEMSET(&pub, 0, sizeof(pub));
+    XMEMSET(dBn, 0, sizeof(dBn));
+    if (wolfSSL_TI_PkaMpToBigInt(d, c.words, dBn, TI_ECC_BN_WORDS) != 0 ||
+            !tiEccScalarOk(dBn, &c)) {
+        ForceZero(dBn, sizeof(dBn));
+        return WC_NO_ERR_TRACE(CRYPTOCB_UNAVAILABLE);
+    }
+
+    h = (AsymCrypt_Handle)wolfSSL_TI_getAsymCryptHandle();
+    if (h == NULL) {
+        ForceZero(dBn, sizeof(dBn));
+        return WC_HW_E;
+    }
+
+    wolfSSL_TI_lockCCM();
+    st = AsymCrypt_ECDSAKeyGenPublic(h, &c.cp, &pub, dBn, c.curveType);
+    wolfSSL_TI_unlockCCM();
+    ForceZero(dBn, sizeof(dBn));
+
+    ret = WC_HW_E;
+    if (st == ASYM_CRYPT_RETURN_SUCCESS &&
+            !(wolfSSL_TI_PkaBigIntIsZero(pub.x) &&
+              wolfSSL_TI_PkaBigIntIsZero(pub.y))) {
+        pubOut[0] = ECC_POINT_UNCOMP;
+        ret = wolfSSL_TI_PkaBigIntToBytes(pub.x, pubOut + 1, c.bytes);
+        if (ret == 0)
+            ret = wolfSSL_TI_PkaBigIntToBytes(pub.y, pubOut + 1 + c.bytes,
+                                              c.bytes);
+        if (ret == BUFFER_E)
+            ret = WC_HW_E;
+    }
+    if (ret == 0)
+        *pubOutSz = ptSz;               /* exactly 1 + 2 * dp->size */
+
+    ForceZero(&pub, sizeof(pub));
+    return ret;
+}
+
+/* ---- crypto callback entry (called by the dispatcher in ti-pka.c) ---- */
+
+int wolfSSL_TI_PkaEccCb(struct wc_CryptoInfo* info)
+{
+    switch (info->pk.type) {
+    #ifdef HAVE_ECC_SIGN
+        case WC_PK_TYPE_ECDSA_SIGN:
+            return tiEccSign(info->pk.eccsign.in, info->pk.eccsign.inlen,
+                info->pk.eccsign.out, info->pk.eccsign.outlen,
+                info->pk.eccsign.rng, info->pk.eccsign.key);
+    #endif
+    #ifdef HAVE_ECC_VERIFY
+        case WC_PK_TYPE_ECDSA_VERIFY:
+            return tiEccVerify(info->pk.eccverify.sig,
+                info->pk.eccverify.siglen, info->pk.eccverify.hash,
+                info->pk.eccverify.hashlen, info->pk.eccverify.res,
+                info->pk.eccverify.key);
+    #endif
+    #ifdef HAVE_ECC_DHE
+        case WC_PK_TYPE_ECDH:
+            return tiEccEcdh(info->pk.ecdh.private_key,
+                info->pk.ecdh.public_key, info->pk.ecdh.out,
+                info->pk.ecdh.outlen);
+        case WC_PK_TYPE_EC_KEYGEN:
+            return tiEccMakeKey(info->pk.eckg.rng, info->pk.eckg.key);
+    #endif
+        case WC_PK_TYPE_EC_MAKE_PUB:
+            return tiEccMakePub(info->pk.ecc_make_pub.key,
+                info->pk.ecc_make_pub.pubOut, info->pk.ecc_make_pub.pubOutSz);
+        default:
+            /* check-key, get-size, ...: software */
+            return WC_NO_ERR_TRACE(CRYPTOCB_UNAVAILABLE);
+    }
+}
 
 #ifdef __cplusplus
     } /* extern "C" */
 #endif
 
-#endif /* WOLFSSL_TI_CRYPT && HAVE_ECC */
+#endif /* WOLFSSL_TI_ECC && HAVE_ECC */
