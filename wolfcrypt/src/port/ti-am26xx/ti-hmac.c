@@ -47,6 +47,15 @@
 #include "ti-am26xx.h"
 #include <wolfssl/wolfcrypt/hash.h>
 #include <wolfssl/wolfcrypt/logging.h>
+#ifdef WOLF_CRYPTO_CB
+    #include <wolfssl/wolfcrypt/cryptocb.h>
+#endif
+#ifdef NO_INLINE
+    #include <wolfssl/wolfcrypt/misc.h>
+#else
+    #define WOLFSSL_MISC_INCLUDED
+    #include <wolfcrypt/src/misc.c>
+#endif
 
 #include <security_common/drivers/crypto/dthe/dthe.h>
 #include <security_common/drivers/crypto/dthe/dthe_sha.h>
@@ -553,6 +562,157 @@ int wc_HmacSetKey_ex(Hmac* hmac, int type, const byte* key,
 int wolfSSL_GetHmacMaxSize(void)
 {
     return WC_MAX_DIGEST_SIZE;
+}
+
+/* ------------------------------------------------------------------------ */
+/* One-shot HMAC: wc_HmacGenerate(_ex), wc_HmacVerify(_ex)                  */
+/* Same behaviour as wolfcrypt/src/hmac.c (which is not built with          */
+/* WOLFSSL_TI_HASH): a crypto callback device is offered the whole          */
+/* operation first; otherwise Init/SetKey/Update/Final on the DTHE path.    */
+/* With a NULL key the caller initialized hmac (key on the device); if no   */
+/* device computes the tag, MISSING_KEY.                                    */
+/* ------------------------------------------------------------------------ */
+int wc_HmacGenerate_ex(Hmac* hmac, int type, byte* out, word32* outSz,
+                       const byte* in, word32 inSz,
+                       const byte* key, word32 keySz,
+                       void* heap, int devId)
+{
+    int    ret;
+    word32 digestSz;
+    int    callerCtx = (key == NULL);
+#ifdef WOLF_CRYPTO_CB
+    const byte noInput = 0;
+#endif
+
+    if (hmac == NULL || out == NULL || outSz == NULL ||
+            (in == NULL && inSz != 0) || (key == NULL && keySz != 0)) {
+        return BAD_FUNC_ARG;
+    }
+
+    ret = wc_HmacSizeByType(type);
+    if (ret < 0)
+        return ret;
+    digestSz = (word32)ret;
+    if (*outSz < digestSz)
+        return BUFFER_E;
+
+#ifdef WOLF_CRYPTO_CB
+    hmac->devId = devId;
+    #ifndef WOLF_CRYPTO_CB_FIND
+    if (devId != INVALID_DEVID)
+    #endif
+    {
+        ret = wc_CryptoCb_Hmac(hmac, type, key, keySz,
+                               (in != NULL) ? in : &noInput, inSz, out);
+        if (ret != WC_NO_ERR_TRACE(CRYPTOCB_UNAVAILABLE)) {
+            if (ret == 0)
+                *outSz = digestSz;
+            return ret;
+        }
+    }
+#endif
+
+    if (callerCtx) {
+    #if defined(WOLF_CRYPTO_CB) && defined(WOLF_PRIVATE_KEY_ID)
+        if ((hmac->idLen <= 0) && (hmac->labelLen <= 0))
+    #endif
+        {
+            return MISSING_KEY;
+        }
+    }
+
+    ret = 0;
+    if (!callerCtx)
+        ret = wc_HmacInit(hmac, heap, devId);
+    if (ret == 0) {
+        ret = wc_HmacSetKey(hmac, type, key, keySz);
+        if (ret == 0)
+            ret = wc_HmacUpdate(hmac, in, inSz);
+        if (ret == 0)
+            ret = wc_HmacFinal(hmac, out);
+        if (!callerCtx)
+            wc_HmacFree(hmac);
+    }
+    if (ret == 0)
+        *outSz = digestSz;
+
+    return ret;
+}
+
+int wc_HmacGenerate(int type, byte* out, word32* outSz,
+                    const byte* in, word32 inSz,
+                    const byte* key, word32 keySz)
+{
+    int ret;
+    const byte emptyKey = 0;
+    WC_DECLARE_VAR(hmac, Hmac, 1, 0);
+
+    /* No caller context: a NULL key is a key of zero length. */
+    if (key == NULL && keySz == 0)
+        key = &emptyKey;
+
+    WC_ALLOC_VAR_EX(hmac, Hmac, 1, NULL, DYNAMIC_TYPE_HMAC,
+        return MEMORY_E);
+
+    ret = wc_HmacGenerate_ex(hmac, type, out, outSz, in, inSz, key, keySz,
+                             NULL, INVALID_DEVID);
+
+    WC_FREE_VAR_EX(hmac, NULL, DYNAMIC_TYPE_HMAC);
+
+    return ret;
+}
+
+/* checkSz must be the digest size of type. 0 when the tag matches,
+ * MAC_CMP_FAILED_E when it does not. */
+int wc_HmacVerify_ex(Hmac* hmac, int type, const byte* check, word32 checkSz,
+                     const byte* in, word32 inSz,
+                     const byte* key, word32 keySz,
+                     void* heap, int devId)
+{
+    int    ret;
+    byte   tag[WC_MAX_DIGEST_SIZE];
+    word32 tagSz = sizeof(tag);
+
+    if (check == NULL)
+        return BAD_FUNC_ARG;
+
+    ret = wc_HmacSizeByType(type);
+    if (ret < 0)
+        return ret;
+    if (checkSz != (word32)ret)
+        return BAD_FUNC_ARG;
+
+    XMEMSET(tag, 0, sizeof(tag));
+    ret = wc_HmacGenerate_ex(hmac, type, tag, &tagSz, in, inSz, key, keySz,
+                             heap, devId);
+    if (ret == 0 && ConstantCompare(check, tag, (int)checkSz) != 0)
+        ret = MAC_CMP_FAILED_E;
+
+    ForceZero(tag, sizeof(tag));
+
+    return ret;
+}
+
+int wc_HmacVerify(int type, const byte* check, word32 checkSz,
+                  const byte* in, word32 inSz,
+                  const byte* key, word32 keySz)
+{
+    int ret;
+    const byte emptyKey = 0;
+    WC_DECLARE_VAR(hmac, Hmac, 1, 0);
+
+    if (key == NULL && keySz == 0)
+        key = &emptyKey;
+
+    WC_ALLOC_VAR_EX(hmac, Hmac, 1, NULL, DYNAMIC_TYPE_HMAC,
+        return MEMORY_E);
+
+    ret = wc_HmacVerify_ex(hmac, type, check, checkSz, in, inSz, key, keySz,
+                           NULL, INVALID_DEVID);
+
+    WC_FREE_VAR_EX(hmac, NULL, DYNAMIC_TYPE_HMAC);
+
+    return ret;
 }
 
 #ifdef __cplusplus
