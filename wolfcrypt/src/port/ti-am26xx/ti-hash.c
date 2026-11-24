@@ -382,6 +382,13 @@ static int tiHashInit(wolfssl_TI_Hash* h, int devId)
     return 0;
 }
 
+/* devId to re-init with in the Reset functions */
+#ifdef WOLF_CRYPTO_CB
+    #define TI_HASH_DEVID(h)    ((h)->devId)
+#else
+    #define TI_HASH_DEVID(h)    INVALID_DEVID
+#endif
+
 static int tiHashCopy(wolfssl_TI_Hash* src, wolfssl_TI_Hash* dst)
 {
     if (src == NULL || dst == NULL) return BAD_FUNC_ARG;
@@ -529,6 +536,13 @@ int wc_Sha224Hash(const byte* data, word32 len, byte* hash)
 
 void wc_Sha224Free(Sha224* sha224) { hashFreeBuf((TiHashBuf*)sha224); }
 
+int wc_Sha224Reset(Sha224* sha224)
+{
+    if (sha224 == NULL) return BAD_FUNC_ARG;
+    wc_Sha224Free(sha224);
+    return wc_InitSha224_ex(sha224, NULL, TI_HASH_DEVID(sha224));
+}
+
 #endif /* WOLFSSL_SHA224 */
 
 /* ======================================================================== */
@@ -578,6 +592,15 @@ int wc_Sha256Hash(const byte* data, word32 len, byte* hash)
 }
 
 void wc_Sha256Free(Sha256* sha256) { hashFreeBuf((TiHashBuf*)sha256); }
+
+/* Reset: back to the freshly initialized state, keeping the devId (as the
+ * sha256.c/sha512.c fallback: Free, then Init_ex). */
+int wc_Sha256Reset(Sha256* sha256)
+{
+    if (sha256 == NULL) return BAD_FUNC_ARG;
+    wc_Sha256Free(sha256);
+    return wc_InitSha256_ex(sha256, NULL, TI_HASH_DEVID(sha256));
+}
 
 #endif /* !NO_SHA256 */
 
@@ -644,6 +667,13 @@ void wc_Sha384Free(wc_Sha384* sha)
     hashFreeBuf(TI_SHA512_BUF(sha));
 }
 
+int wc_Sha384Reset(wc_Sha384* sha)
+{
+    if (sha == NULL) return BAD_FUNC_ARG;
+    wc_Sha384Free(sha);
+    return wc_InitSha384_ex(sha, sha->heap, TI_HASH_DEVID(sha));
+}
+
 #endif /* WOLFSSL_SHA384 */
 
 #if defined(WOLFSSL_SHA512)
@@ -703,6 +733,13 @@ void wc_Sha512Free(wc_Sha512* sha)
 {
     if (sha == NULL) return;
     hashFreeBuf(TI_SHA512_BUF(sha));
+}
+
+int wc_Sha512Reset(wc_Sha512* sha)
+{
+    if (sha == NULL) return BAD_FUNC_ARG;
+    wc_Sha512Free(sha);
+    return wc_InitSha512_ex(sha, sha->heap, TI_HASH_DEVID(sha));
 }
 
 #endif /* WOLFSSL_SHA512 */
