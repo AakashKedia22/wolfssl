@@ -157,8 +157,7 @@ int wolfSSL_TI_PkaBigIntIsZero(const uint32_t* a)
 
 /* ---- WOLF_CRYPTO_CB dispatcher ---- */
 
-static int wolfSSL_TI_PkaCryptoCb(int devId, struct wc_CryptoInfo* info,
-                                  void* ctx)
+int wolfSSL_TI_PkaCryptoCb(int devId, struct wc_CryptoInfo* info, void* ctx)
 {
     int ret = WC_NO_ERR_TRACE(CRYPTOCB_UNAVAILABLE);
 

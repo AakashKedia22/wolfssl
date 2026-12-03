@@ -77,6 +77,11 @@ int wolfSSL_TI_CommonInit(void)
     return 0;
 }
 
+#ifdef WOLFSSL_TI_EXTERN_HANDLES
+/* Opened by the application (TIFS HSMRt main_nortos.c) */
+extern DTHE_Handle gShaHandle;
+#endif
+
 int wolfSSL_TI_CCMInit(void)
 {
     if (gDtheInit)
@@ -85,15 +90,22 @@ int wolfSSL_TI_CCMInit(void)
         return false;
     gDtheInit = true;
 
+#ifdef WOLFSSL_TI_EXTERN_HANDLES
+    /* DTHE instance 0 is already open: DTHE_open() would fail */
+    gDtheHandle = gShaHandle;
+#else
     DTHE_init();
     gDtheHandle = DTHE_open(0);
+#endif
     if (gDtheHandle == NULL) {
         gDtheInit = false;
         return false;
     }
 
     if (DTHE_AES_open(gDtheHandle) != DTHE_AES_RETURN_SUCCESS) {
+#ifndef WOLFSSL_TI_EXTERN_HANDLES
         DTHE_close(gDtheHandle);
+#endif
         gDtheHandle = NULL;
         gDtheInit = false;
         return false;
@@ -101,7 +113,9 @@ int wolfSSL_TI_CCMInit(void)
 
     if (DTHE_SHA_open(gDtheHandle) != DTHE_SHA_RETURN_SUCCESS) {
         DTHE_AES_close(gDtheHandle);
+#ifndef WOLFSSL_TI_EXTERN_HANDLES
         DTHE_close(gDtheHandle);
+#endif
         gDtheHandle = NULL;
         gDtheInit = false;
         return false;
@@ -160,6 +174,20 @@ void* wolfSSL_TI_getRngHandle(void)
 #endif /* WOLFSSL_TI_PKA || WOLFSSL_TI_RNG */
 
 #ifdef WOLFSSL_TI_PKA
+#ifdef WOLFSSL_TI_EXTERN_HANDLES
+/* Opened by the application after gRngHandle (TIFS HSMRt main_nortos.c) */
+extern AsymCrypt_Handle gAsymCryptHandle;
+
+void* wolfSSL_TI_getAsymCryptHandle(void)
+{
+    if (wolfSSL_TI_CommonInit() != 0)
+        return NULL;
+    /* RNG_setup() once on the shared TRNG, as for the port-owned handle */
+    if (wolfSSL_TI_getRngHandle() == NULL)
+        return NULL;
+    return (void*)gAsymCryptHandle;
+}
+#else
 void* wolfSSL_TI_getAsymCryptHandle(void)
 {
     static AsymCrypt_Handle gAsymHandle = NULL;
@@ -180,6 +208,7 @@ void* wolfSSL_TI_getAsymCryptHandle(void)
 
     return (void*)gAsymHandle;
 }
+#endif /* WOLFSSL_TI_EXTERN_HANDLES */
 #endif /* WOLFSSL_TI_PKA */
 
 #ifndef SINGLE_THREADED

@@ -40,6 +40,9 @@
 #include <drivers/soc.h>
 
 #include <wolfssl/wolfcrypt/aes.h>
+#ifdef WOLFSSL_CMAC
+#include <wolfssl/wolfcrypt/cmac.h>
+#endif
 #include <wolfssl/wolfcrypt/error-crypt.h>
 
 #ifdef NO_INLINE
@@ -760,5 +763,81 @@ void wc_AesFree(Aes* aes)
     if (aes != NULL)
         ForceZero(aes, sizeof(*aes));
 }
+
+#ifdef WOLF_PRIVATE_KEY_ID
+/* Same as aes.c: wc_AesInit() plus a key id / label for a crypto callback
+ * device. The key itself is not in the object, so it is never used here. */
+int wc_AesInit_Id(Aes* aes, unsigned char* id, int len, void* heap, int devId)
+{
+    int ret = 0;
+
+    if (aes == NULL || (id == NULL && len > 0))
+        ret = BAD_FUNC_ARG;
+    if (ret == 0 && (len < 0 || len > AES_MAX_ID_LEN))
+        ret = BUFFER_E;
+
+    if (ret == 0)
+        ret = wc_AesInit(aes, heap, devId);
+    if (ret == 0 && id != NULL && len != 0) {
+        XMEMCPY(aes->id, id, (size_t)len);
+        aes->idLen = len;
+        aes->labelLen = 0;
+    }
+    return ret;
+}
+
+int wc_AesInit_Label(Aes* aes, const char* label, void* heap, int devId)
+{
+    int ret = 0;
+    size_t labelLen = 0;
+
+    if (aes == NULL || label == NULL)
+        ret = BAD_FUNC_ARG;
+    if (ret == 0) {
+        labelLen = XSTRLEN(label);
+        if (labelLen == 0 || labelLen > AES_MAX_LABEL_LEN)
+            ret = BUFFER_E;
+    }
+
+    if (ret == 0)
+        ret = wc_AesInit(aes, heap, devId);
+    if (ret == 0) {
+        XMEMCPY(aes->label, label, labelLen);
+        aes->labelLen = (int)labelLen;
+        aes->idLen = 0;
+    }
+    return ret;
+}
+#endif /* WOLF_PRIVATE_KEY_ID */
+
+#if defined(WOLFSSL_CMAC) && defined(WOLFSSL_AES_DIRECT)
+/* CMAC block update for wolfcrypt/src/cmac.c (aes.c has the software
+ * version): CBC-MAC over full blocks, keeping the last block buffered for
+ * wc_CmacFinal(). One DTHE call per block. */
+int wc_local_CmacUpdateAes(struct Cmac *cmac, const byte* in, word32 inSz)
+{
+    int ret = 0;
+
+    while ((ret == 0) && (inSz != 0)) {
+        word32 add = min(inSz, WC_AES_BLOCK_SIZE - cmac->bufferSz);
+        XMEMCPY(&cmac->buffer[cmac->bufferSz], in, add);
+
+        cmac->bufferSz += add;
+        inSz -= add;
+        in += add;
+
+        if (cmac->bufferSz == WC_AES_BLOCK_SIZE && inSz != 0) {
+            xorbuf(cmac->buffer, cmac->digest, WC_AES_BLOCK_SIZE);
+            ret = wc_AesEncryptDirect(&cmac->aes, cmac->digest,
+                                      cmac->buffer);
+            if (ret == 0) {
+                cmac->totalSz += WC_AES_BLOCK_SIZE;
+                cmac->bufferSz = 0;
+            }
+        }
+    }
+    return ret;
+}
+#endif /* WOLFSSL_CMAC && WOLFSSL_AES_DIRECT */
 
 #endif /* !NO_AES && WOLFSSL_TI_CRYPT */

@@ -30,6 +30,13 @@
  * the first TI operation). The port never calls AsymCrypt_close() or
  * RNG_close() on the shared handle (AsymCrypt_close() closes the RNG).
  *
+ * WOLFSSL_TI_EXTERN_HANDLES: the application has already opened DTHE
+ * instance 0 (`DTHE_Handle gShaHandle`), the TRNG (`gRngHandle`) and
+ * AsymCrypt instance 0 (`AsymCrypt_Handle gAsymCryptHandle`), as the TIFS
+ * HSM runtime does in main_nortos.c. The port then uses those handles and
+ * never opens or closes them (implies WOLFSSL_TI_EXTERN_RNG_HANDLE). The
+ * application must serialize its own DTHE/PKA use with wolfCrypt's.
+ *
  * Locking rule: the TI mutex (wolfSSL_TI_lockCCM / wolfSSL_TI_unlockCCM) is
  * NOT recursive. Never call wolfSSL_TI_getAsymCryptHandle(),
  * wolfSSL_TI_CCMInit(), wc_RNG_GenerateBlock(), wc_ecc_gen_k() or any other
@@ -54,6 +61,10 @@
     defined(WOLFSSL_TI_PKA)   || defined(WOLFSSL_TI_RNG)
     #undef  WOLFSSL_TI_AM26XX_COMMON
     #define WOLFSSL_TI_AM26XX_COMMON
+#endif
+
+#if defined(WOLFSSL_TI_EXTERN_HANDLES) && !defined(WOLFSSL_TI_EXTERN_RNG_HANDLE)
+    #define WOLFSSL_TI_EXTERN_RNG_HANDLE
 #endif
 
 /* ---- configuration sanity ---- */
@@ -124,6 +135,14 @@ void* wolfSSL_TI_getAsymCryptHandle(void);
  * Ed25519 as compiled in). Keys must be created with *_init_ex(..., devId)
  * or wc_InitRsaKey_ex(..., devId). Returns 0, BAD_FUNC_ARG, ALREADY_E... */
 WOLFSSL_API int wolfSSL_TI_PkaRegister(int devId);
+
+/* The crypto callback wolfSSL_TI_PkaRegister() registers. An application
+ * that registers its own callback for the device (for example to add
+ * WC_ALGO_TYPE_KEYSTORE requests) passes the rest on to this one; it must call
+ * wolfSSL_TI_CommonInit() first, as wolfSSL_TI_PkaRegister() does. */
+struct wc_CryptoInfo;
+WOLFSSL_API int wolfSSL_TI_PkaCryptoCb(int devId, struct wc_CryptoInfo* info,
+                                       void* ctx);
 
 #ifdef WOLFSSL_TI_ED25519
 /* Deprecated: same as wolfSSL_TI_PkaRegister(). Call only one of them. */

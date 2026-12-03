@@ -59,8 +59,9 @@
  *  - ECDH shared secret (wc_ecc_shared_secret),
  *  - key generation (d from wolfSSL's DRBG via wc_ecc_gen_k, Q = d*G on the
  *    PKA) and public key derivation (wc_ecc_make_pub).
- * Not offloaded (software): the mp_int r,s *_ex APIs, key checks
- * (EC_CHECK_PUB_KEY), RSA keygen (not implemented in TIFS), and the TIFS
+ * Key checks (EC_CHECK_PUB_KEY): range and point-on-curve in mp_int
+ * arithmetic here, d*G == Q on the PKA.
+ * Not offloaded (software): the mp_int r,s *_ex APIs, RSA keygen (not implemented in TIFS), and the TIFS
  * hardware private key generation / driver-chosen nonce (raw TRNG, bypasses
  * the DRBG). The callback runs BEFORE wolfSSL's own argument checks for ECDH
  * and keygen, so the relevant checks are replicated here; anything unusual
@@ -377,9 +378,15 @@ static int tiEccVerify(const byte* sigDer, word32 sigLen, const byte* hash,
 
     if (sigDer == NULL || hash == NULL || res == NULL || key == NULL)
         return WC_NO_ERR_TRACE(CRYPTOCB_UNAVAILABLE);
-    /* software derives the public key for private-only keys */
-    if (key->type == ECC_PRIVATEKEY_ONLY)
-        return WC_NO_ERR_TRACE(CRYPTOCB_UNAVAILABLE);
+    /* Private-only key: derive Q = d*G and cache it in the key, as software
+     * verify does (the key becomes ECC_PRIVATEKEY and can then be exported).
+     * wc_ecc_make_pub_ex() comes back to the PKA through EC_MAKE_PUB; called
+     * before taking the TI lock. */
+    if (key->type == ECC_PRIVATEKEY_ONLY) {
+        int err = wc_ecc_make_pub_ex(key, NULL, NULL);
+        if (err != 0)
+            return err;
+    }
     if (mp_iszero(key->pubkey.x) == MP_YES ||
             mp_iszero(key->pubkey.y) == MP_YES ||
             mp_isone(key->pubkey.z) != MP_YES)
@@ -716,6 +723,101 @@ static int tiEccMakePub(ecc_key* key, byte* pubOut, word32* pubOutSz)
     return ret;
 }
 
+#ifdef HAVE_ECC_CHECK_KEY
+/* ---- public key validation (wc_ecc_check_key) ---- */
+
+/* Same checks, in the same order and with the same errors, as software
+ * _ecc_validate_public_key() (SP 800-56Ar3 5.6.2.3.3/5.6.2.3.4), so the
+ * result does not depend on whether software ECC is compiled in
+ * (WOLF_CRYPTO_CB_ONLY_ECC). The point-on-curve test is plain mp_int
+ * arithmetic: the PKA driver has no point validation operation.
+ *   pub      X9.63 0x04||X||Y of key->pubkey, NULL for a private-only key
+ *   checkOrder  point * n == infinity: implied by being on the curve, as
+ *               every curve in tiEccCurves has cofactor 1
+ *   checkPriv   d in [1, n-1] and, on the PKA, d*G == Q */
+static int tiEccCheckPub(ecc_key* key, const byte* pub, word32 pubSz,
+                         int checkOrder, int checkPriv)
+{
+    TiEccCurve c;
+    mp_int* t = NULL;              /* p, a, b, x, y, scratch */
+    mp_int *p, *a, *b, *x, *y, *u;
+    word32 n;
+    int ret;
+
+    (void)checkOrder;
+
+    if (key == NULL)
+        return BAD_FUNC_ARG;
+    if (tiEccLoadCurve(key, &c) != 0)
+        return WC_NO_ERR_TRACE(CRYPTOCB_UNAVAILABLE);
+
+    /* software: no point (private-only key) is the point at infinity */
+    if (pub == NULL || pubSz == 0U)
+        return ECC_INF_E;
+    n = c.bytes;
+    if (pubSz != 1U + 2U * n || pub[0] != ECC_POINT_UNCOMP)
+        return ECC_BAD_ARG_E;
+    if (tiEccIsZero(pub + 1, 2U * n))
+        return ECC_INF_E;
+
+    t = (mp_int*)XMALLOC(6 * sizeof(mp_int), key->heap, DYNAMIC_TYPE_ECC);
+    if (t == NULL)
+        return MEMORY_E;
+    p = &t[0]; a = &t[1]; b = &t[2]; x = &t[3]; y = &t[4]; u = &t[5];
+
+    ret = mp_init_multi(p, a, b, x, y, u);
+    if (ret == MP_OKAY) ret = wolfSSL_TI_PkaBigIntToMp(c.cp.prime, p);
+    if (ret == MP_OKAY) ret = wolfSSL_TI_PkaBigIntToMp(c.cp.a, a);
+    if (ret == MP_OKAY) ret = wolfSSL_TI_PkaBigIntToMp(c.cp.b, b);
+    if (ret == MP_OKAY) ret = mp_read_unsigned_bin(x, pub + 1, n);
+    if (ret == MP_OKAY) ret = mp_read_unsigned_bin(y, pub + 1 + n, n);
+
+    /* Qx, Qy in [0, p-1] */
+    if (ret == MP_OKAY &&
+            (mp_cmp(x, p) != MP_LT || mp_cmp(y, p) != MP_LT))
+        ret = ECC_OUT_OF_RANGE_E;
+
+    /* on the curve: y^2 == x^3 + a*x + b (mod p). u = x^2 + a, so
+     * x^3 + a*x = u * x. */
+    if (ret == MP_OKAY) ret = mp_sqrmod(x, p, u);
+    if (ret == MP_OKAY) ret = mp_addmod(u, a, p, u);
+    if (ret == MP_OKAY) ret = mp_mulmod(u, x, p, u);
+    if (ret == MP_OKAY) ret = mp_addmod(u, b, p, u);
+    if (ret == MP_OKAY) ret = mp_sqrmod(y, p, a);    /* a no longer needed */
+    if (ret == MP_OKAY && mp_cmp(u, a) != MP_EQ)
+        ret = IS_POINT_E;
+
+    mp_clear(p); mp_clear(a); mp_clear(b);
+    mp_clear(x); mp_clear(y); mp_clear(u);
+    XFREE(t, key->heap, DYNAMIC_TYPE_ECC);
+
+    if (ret == MP_OKAY && checkPriv && key->type == ECC_PRIVATEKEY) {
+        uint32_t dBn[TI_ECC_BN_WORDS];
+        byte q[1 + 2 * TI_ECC_MAX_BYTES];
+        word32 qSz = sizeof(q);
+        mp_int* d = wc_ecc_key_get_priv(key);
+
+        /* d in [1, n-1] */
+        XMEMSET(dBn, 0, sizeof(dBn));
+        if (d == NULL || mp_iszero(d) == MP_YES || mp_isneg(d) == MP_YES ||
+                wolfSSL_TI_PkaMpToBigInt(d, c.words, dBn,
+                                         TI_ECC_BN_WORDS) != 0 ||
+                wolfSSL_TI_PkaBigIntCmp(dBn, c.cp.order) >= 0)
+            ret = ECC_PRIV_KEY_E;
+        ForceZero(dBn, sizeof(dBn));
+
+        /* d * G == Q, as software ecc_check_privkey_gen() */
+        if (ret == MP_OKAY) {
+            ret = tiEccMakePub(key, q, &qSz);
+            if (ret == 0 && (qSz != pubSz || XMEMCMP(q, pub, qSz) != 0))
+                ret = ECC_PRIV_KEY_E;
+        }
+        ForceZero(q, sizeof(q));
+    }
+    return ret;
+}
+#endif /* HAVE_ECC_CHECK_KEY */
+
 /* ---- crypto callback entry (called by the dispatcher in ti-pka.c) ---- */
 
 int wolfSSL_TI_PkaEccCb(struct wc_CryptoInfo* info)
@@ -745,8 +847,15 @@ int wolfSSL_TI_PkaEccCb(struct wc_CryptoInfo* info)
         case WC_PK_TYPE_EC_MAKE_PUB:
             return tiEccMakePub(info->pk.ecc_make_pub.key,
                 info->pk.ecc_make_pub.pubOut, info->pk.ecc_make_pub.pubOutSz);
+    #ifdef HAVE_ECC_CHECK_KEY
+        case WC_PK_TYPE_EC_CHECK_PUB_KEY:
+            return tiEccCheckPub(info->pk.ecc_check_pub.key,
+                info->pk.ecc_check_pub.pubKey, info->pk.ecc_check_pub.pubKeySz,
+                info->pk.ecc_check_pub.checkOrder,
+                info->pk.ecc_check_pub.checkPriv);
+    #endif
         default:
-            /* check-key, get-size, ...: software */
+            /* get-size, ...: software */
             return WC_NO_ERR_TRACE(CRYPTOCB_UNAVAILABLE);
     }
 }
